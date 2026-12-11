@@ -8,8 +8,11 @@
 # <dst> with the size it has in the last source holding that name (a later
 # source overrides an earlier one, as the copies do). Prints every name that
 # is missing or has another size. A full /data or tmpfs can leave a file out,
-# empty or cut part way. One wc per directory and one awk in all; without any
-# awk, a slower loop with one wc per file.
+# empty or cut part way. A link in the user dir is no file of that source (the
+# stage skips it); a link anywhere else counts by its target, as cp copies it.
+# One wc per directory and one awk in all; without any awk, a slower loop with
+# one wc per file.
+_sm_src() { [ -f "$1" ] && { [ "${1%/*}" != "$USER_CERT_DIR" ] || [ ! -L "$1" ]; }; }
 sizes_match() {
   _sm_dst="$1"
   shift
@@ -19,11 +22,11 @@ sizes_match() {
       _sm_s="$1"
       shift
       for _sm_f in "$_sm_s"/*; do
-        [ -f "$_sm_f" ] || continue
+        _sm_src "$_sm_f" || continue
         _sm_n="${_sm_f##*/}"
         _sm_later=0
         for _sm_l in "$@"; do
-          [ -f "$_sm_l/$_sm_n" ] && { _sm_later=1; break; }
+          _sm_src "$_sm_l/$_sm_n" && { _sm_later=1; break; }
         done
         [ "$_sm_later" = 1 ] && continue
         if [ ! -f "$_sm_dst/$_sm_n" ] ||
@@ -37,7 +40,15 @@ sizes_match() {
     return "$_sm_rc"
   fi
   _sm_out=$({
-    for _sm_d in "$@"; do wc -c "$_sm_d"/* 2>/dev/null; done
+    for _sm_d in "$@"; do
+      (
+        set --
+        for _sm_f in "$_sm_d"/*; do
+          _sm_src "$_sm_f" && set -- "$@" "$_sm_f"
+        done
+        [ $# -eq 0 ] || wc -c "$@" 2>/dev/null
+      )
+    done
     echo '--'
     wc -c "$_sm_dst"/* 2>/dev/null
   } | $CMD_AWK '
@@ -60,7 +71,7 @@ sizes_match() {
   if [ "$_sm_rc" -ne 0 ]; then
     _sm_out=$(printf '%s\n' "$_sm_out" | while IFS= read -r _sm_n; do
       for _sm_d in "$@"; do
-        [ -f "$_sm_d/$_sm_n" ] && { printf '%s\n' "$_sm_n"; break; }
+        _sm_src "$_sm_d/$_sm_n" && { printf '%s\n' "$_sm_n"; break; }
       done
     done)
     _sm_rc=0
@@ -117,11 +128,14 @@ cert_has() {
 # Hash rules match <hash>.* in the stage. Subject rules are matched only against
 # certificates that came from the user/custom stores - scanning all ~150 system
 # certs on every sync was pure overhead.
+# remove_conflicting_certs <stage> [<stock source>] - the stock source is the
+# dir the stage took its stock certificates from (default: the snapshot).
 remove_conflicting_certs() {
   _rc_dir="$1"
+  _rc_stock="${2:-$BASE_CERT_DIR}"
 
   if [ -f "$EXCLUDE_HASH_FILE" ]; then
-    while IFS= read -r _rc_hash; do
+    while IFS= read -r _rc_hash || [ -n "$_rc_hash" ]; do
       _rc_hash="${_rc_hash%"$CR"}" # a rules file saved on Windows
       case "$_rc_hash" in
         '' | '#'*) continue ;;
@@ -142,11 +156,11 @@ remove_conflicting_certs() {
   fi
 
   [ -f "$EXCLUDE_SUBJ_FILE" ] || {
-    unset _rc_dir _rc_hash
+    unset _rc_dir _rc_stock _rc_hash
     return 0
   }
   [ -s "$EXCLUDE_SUBJ_FILE" ] || {
-    unset _rc_dir _rc_hash
+    unset _rc_dir _rc_stock _rc_hash
     return 0
   }
 
@@ -156,14 +170,32 @@ remove_conflicting_certs() {
       [ -f "$_rc_f" ] || continue
       _rc_base="${_rc_f##*/}"
       [ -f "$_rc_dir/$_rc_base" ] || continue
+      # A custom certificate of the same name is the staged one: it is
+      # judged in its own pass.
+      [ "$_rc_src" = "$USER_CERT_DIR" ] && [ -f "$CUSTOM_CERT_DIR/$_rc_base" ] && continue
       if _rc_pat=$(rule_subject_match "$_rc_f"); then
         rm -f "$_rc_dir/$_rc_base" 2>/dev/null
         log_debug "Excluded by subject '$_rc_pat': $_rc_base"
+        # The certificate it shadowed under that name (a stock one, or the
+        # user one a custom one replaced) is staged again.
+        for _rc_low in "$USER_CERT_DIR" "$_rc_stock"; do
+          [ "$_rc_low" != "$_rc_src" ] && [ -f "$_rc_low/$_rc_base" ] && [ ! -L "$_rc_low/$_rc_base" ] || continue
+          [ "$_rc_low" = "$USER_CERT_DIR" ] && rule_subject_match "$_rc_low/$_rc_base" >/dev/null && continue
+          # The live store (no snapshot) can hold the excluded cert itself.
+          [ "$_rc_low" != "$BASE_CERT_DIR" ] && cmp -s "$_rc_low/$_rc_base" "$_rc_f" 2>/dev/null && continue
+          cp -f "$_rc_low/$_rc_base" "$_rc_dir/" 2>/dev/null
+          if [ "$(wc -c <"$_rc_low/$_rc_base")" != "$(wc -c 2>/dev/null <"$_rc_dir/$_rc_base")" ]; then
+            log_error "Staging failed: $_rc_base was not copied whole from $_rc_low (is /data full?)"
+            unset _rc_dir _rc_stock _rc_hash _rc_src _rc_f _rc_base _rc_pat _rc_low
+            return 1
+          fi
+          break
+        done
       fi
     done
   done
 
-  unset _rc_dir _rc_hash _rc_src _rc_f _rc_base _rc_pat
+  unset _rc_dir _rc_stock _rc_hash _rc_src _rc_f _rc_base _rc_pat _rc_low
   return 0
 }
 
@@ -171,10 +203,16 @@ remove_conflicting_certs() {
 # in the certificate (rc 0), or nothing (rc 1).
 rule_subject_match() {
   [ -s "$EXCLUDE_SUBJ_FILE" ] || return 1
-  while IFS= read -r _rs_pat; do
+  while IFS= read -r _rs_pat || [ -n "$_rs_pat" ]; do
     _rs_pat="${_rs_pat%"$CR"}"
     case "$_rs_pat" in
       '' | '#'*) continue ;;
+    esac
+    # Only spaces and tabs: a blank line. As a pattern it matched every
+    # certificate.
+    case "$_rs_pat" in
+      *[!" 	"]*) ;;
+      *) continue ;;
     esac
     if cert_has "$_rs_pat" "$1"; then
       printf '%s\n' "$_rs_pat"
@@ -194,7 +232,7 @@ cert_excluded() {
   _ce_h="${1##*/}"
   _ce_h="${_ce_h%%.*}"
   if [ -f "$EXCLUDE_HASH_FILE" ]; then
-    while IFS= read -r _ce_l; do
+    while IFS= read -r _ce_l || [ -n "$_ce_l" ]; do
       [ "${_ce_l%"$CR"}" = "$_ce_h" ] || continue
       case "$_ce_h" in
         [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
@@ -255,7 +293,17 @@ stage_certs() {
   fi
 
   if dir_has_files "$USER_CERT_DIR"; then
-    cp -f "$USER_CERT_DIR"/* "$CERT_STAGE"/ 2>/dev/null
+    # Regular files only: Android (uid system) owns this dir, and cp follows a
+    # link - root would copy its target, any root-only file, into the store
+    # every app reads (a FIFO would block the copy).
+    for _sc_f in "$USER_CERT_DIR"/*; do
+      if [ -f "$_sc_f" ] && [ ! -L "$_sc_f" ]; then
+        cp -f "$_sc_f" "$CERT_STAGE"/ 2>/dev/null
+      elif [ -e "$_sc_f" ] || [ -L "$_sc_f" ]; then
+        log_warn "User cert '${_sc_f##*/}' is not a regular file - skipped"
+      fi
+    done
+    unset _sc_f
     log_debug "User certs staged: $(count_files "$USER_CERT_DIR")"
   else
     log_debug "No user certificates present"
@@ -278,9 +326,14 @@ stage_certs() {
     unset _sc_src _sc_bad
     return 1
   fi
-  unset _sc_src _sc_bad
+  unset _sc_bad
 
-  remove_conflicting_certs "$CERT_STAGE"
+  if ! remove_conflicting_certs "$CERT_STAGE" "$_sc_src"; then
+    rm -rf "$CERT_STAGE" 2>/dev/null
+    unset _sc_src
+    return 1
+  fi
+  unset _sc_src
 
   log_info "Staged $(count_files "$CERT_STAGE") certificates"
   return 0
@@ -289,9 +342,8 @@ stage_certs() {
 # ── Copy into the live store ──────────────────────────────────────────────────
 # store_fill <store> - copies the stage into <store> and prints the files that
 # did not arrive whole (rc 1). Only what is missing from <store> or differs in
-# size is copied, plus user/custom certificates whose content changed: a copy
-# that fails on a full tmpfs then never touches a stock certificate apps
-# already trust.
+# size or content is copied: a copy that fails on a full tmpfs then never
+# touches a stock certificate apps already trust.
 store_fill() {
   _sf_store="$1"
   if ! dir_has_files "$_sf_store"; then
@@ -306,8 +358,13 @@ store_fill() {
       case "$_sf_nl$_sf_need$_sf_nl" in
         *"$_sf_nl$_sf_n$_sf_nl"*) ;;
         *)
-          [ -f "$USER_CERT_DIR/$_sf_n" ] || [ -f "$CUSTOM_CERT_DIR/$_sf_n" ] || continue
-          cmp -s "$_sf_f" "$_sf_store/$_sf_n" 2>/dev/null && continue
+          cmp -s "$_sf_f" "$_sf_store/$_sf_n" 2>/dev/null
+          _sf_cmp=$?
+          [ "$_sf_cmp" = 0 ] && continue
+          # Not only user/custom names: a removed one can have left its own
+          # content, of the same size, under a stock certificate's name. Such
+          # a name is copied only when cmp found other content (rc 1).
+          [ "$_sf_cmp" = 1 ] || [ -f "$USER_CERT_DIR/$_sf_n" ] || [ -f "$CUSTOM_CERT_DIR/$_sf_n" ] || continue
           ;;
       esac
       cp -f "$_sf_f" "$_sf_store"/ 2>/dev/null
@@ -323,7 +380,7 @@ store_fill() {
     done
     printf '%s\n' "$_sf_bad" | head -n 1
   fi
-  unset _sf_store _sf_f _sf_n _sf_need _sf_nl _sf_bad
+  unset _sf_store _sf_f _sf_n _sf_need _sf_nl _sf_bad _sf_cmp
   return "$_sf_rc"
 }
 
@@ -391,10 +448,17 @@ verify_inject() {
 
 # mount_tmpfs <dir> - a tmpfs that is 0755 from the start: the default 1777
 # would let any uid add a file until fix_permissions runs. A mount that
-# refuses the option gets the plain call.
+# refuses the option gets the plain call, made 0755 before anything is copied
+# in. It must then be empty: until the chmod any uid could add a file. One
+# that cannot be made 0755 or is not empty is unmounted again and the mount
+# counts as failed.
 mount_tmpfs() {
-  mount -t tmpfs -o mode=0755 tmpfs "$1" 2>/dev/null ||
-    mount -t tmpfs tmpfs "$1" 2>/dev/null
+  mount -t tmpfs -o mode=0755 tmpfs "$1" 2>/dev/null && return 0
+  mount -t tmpfs tmpfs "$1" 2>/dev/null || return 1
+  chmod 0755 "$1" 2>/dev/null && ! dir_has_files "$1" && return 0
+  # A writer may hold a file there open: a busy tmpfs goes lazily.
+  umount "$1" 2>/dev/null || umount -l "$1" 2>/dev/null
+  return 1
 }
 
 # ── Android <= 13: tmpfs over /system/etc/security/cacerts ────────────────────
@@ -581,8 +645,7 @@ inject_high() {
 
   if ! _ih_bad=$(store_fill "$TEMP_MOUNT"); then
     log_error "New certificate set incomplete: $_ih_bad (is the tmpfs full?) - the trust store is left as it is"
-    umount "$TEMP_MOUNT" 2>/dev/null
-    rmdir "$TEMP_MOUNT" 2>/dev/null
+    release_temp_mount
     write_stats "INJECT_OK=0"
     unset _ih_ver _ih_cand _ih_bad
     return 1
@@ -598,8 +661,7 @@ inject_high() {
     log_debug "bind ok: $APEX_CONSCRYPT_DIR"
   else
     log_error "bind FAILED: $APEX_CONSCRYPT_DIR - the stock trust store is in place"
-    umount "$TEMP_MOUNT" 2>/dev/null
-    rmdir "$TEMP_MOUNT" 2>/dev/null
+    release_temp_mount
     write_stats "INJECT_OK=0"
     unset _ih_ver _ih_cand _ih_bad
     return 1

@@ -40,3 +40,20 @@ test_short_copy_into_an_active_overlay_keeps_stock_certs() {
     assert_eq "$(stat_of INJECT_OK)" 0 "$mode: INJECT_OK"
   done
 }
+
+# When cmp cannot compare (missing, read error), a stock certificate in an
+# active overlay is not copied over again, so a short copy cannot cost it.
+test_failed_compare_keeps_stock_certs() {
+  new_device 34
+  user_cert test-ca.pem "$TEST_HASH.0"
+  run_mod post-fs-data.sh
+  run_mod service.sh
+  user_cert other-ca.pem "$OTHER_HASH.0"
+  echo 'cmp() { return 2; }' >"$TUC_ROOT/hooks.sh"
+  TUC_CP_FAIL_DEST=com.android.conscrypt/cacerts TUC_CP_FAIL_MODE=truncate
+  export TUC_CP_FAIL_DEST TUC_CP_FAIL_MODE
+  out=$(run_mod service.sh --sync)
+  unset TUC_CP_FAIL_DEST TUC_CP_FAIL_MODE
+  assert_eq "$out" "rc=1" "precondition: sync failed"
+  stock_intact "$TUC_APEX" || fail "stock certs damaged"
+}

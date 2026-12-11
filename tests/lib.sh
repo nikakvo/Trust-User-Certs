@@ -38,6 +38,7 @@ EOF
   # A tmpfs mount empties the target (its old files move aside); a bind
   # mount makes the target show the source's files. TUC_MOUNT_FAIL=all fails
   # every mount, =bind every bind, =mode every mount with -o mode=...
+  # TUC_MOUNT_PROPAGATE=<mountinfo files> adds each new mount to those files.
   cat >"$TUC_STUBS/mount" <<'EOF'
 #!/bin/sh
 printf 'mount %s\n' "$*" >>"$TUC_CALLS"
@@ -54,13 +55,21 @@ done
 [ -d "$dst" ] || exit 1
 [ "${TUC_MOUNT_FAIL:-}" = bind ] && [ "$kind" = bind ] && exit 1
 [ "${TUC_MOUNT_FAIL:-}" = mode ] && [ "$opt" = mode ] && exit 1
-n=$(wc -l <"$TUC_MOUNTS" | tr -d ' ')
+# Each mount gets an id never used before on this device: umount finds the
+# mount and what it hid by that id, so a reused one would drop two mounts.
+n=$(cat "$TUC_ROOT/.mount_seq" 2>/dev/null)
+n=${n:-0}
+echo $((n + 1)) >"$TUC_ROOT/.mount_seq"
 mkdir -p "$TUC_ROOT/.under/$n"
 for f in "$dst"/* "$dst"/.[!.]*; do [ -e "$f" ] && mv "$f" "$TUC_ROOT/.under/$n/"; done
 if [ "$kind" = bind ]; then
   for f in "$src"/*; do [ -e "$f" ] && "$TUC_REAL_CP" -p "$f" "$dst/"; done
 fi
 printf '%s %s %s rw 0 0 #%s\n' "$kind" "$dst" "$kind" "$n" >>"$TUC_MOUNTS"
+# shared propagation: the mount shows in these fake namespaces too
+for f in ${TUC_MOUNT_PROPAGATE:-}; do
+  printf '1 1 0:1 / %s rw - %s %s rw\n' "$dst" "$kind" "$kind" >>"$f"
+done
 exit 0
 EOF
   # umount [-l] <dir>: pops the last mount on <dir> and restores what it hid.
@@ -77,9 +86,11 @@ for f in "$TUC_ROOT/.under/$n"/* "$TUC_ROOT/.under/$n"/.[!.]*; do [ -e "$f" ] &&
 exit 0
 EOF
   # Tools that must never act on the host: log and succeed.
-  # nsenter --mount=<fake proc>/<pid>/ns/mnt -- ...: logs, and keeps that
-  # fake process's mountinfo in step for umount and for the module's guarded
-  # bind (sh -c ... tuc <src> <dst> <probe>: binds only if <src>/<probe> exists).
+  # nsenter --mount=<fake proc>/<pid>/ns/mnt -- <command>: logs, then runs
+  # <command> "in" that fake namespace: its mountinfo file stands for
+  # /proc/self/mountinfo and the mount / umount found first on PATH act on
+  # that file only (stubs in $TUC_STUBS/ns). A module script given as
+  # /system/bin/sh -c <script> runs for real with the sh on PATH.
   cat >"$TUC_STUBS/nsenter" <<'EOF'
 #!/bin/sh
 printf 'nsenter %s\n' "$*" >>"$TUC_CALLS"
@@ -88,45 +99,48 @@ case "$1" in --mount=*) ns=${1#--mount=}; ns=${ns%/ns/mnt} ;; esac
 shift
 [ "$1" = -- ] && shift
 [ -n "$ns" ] && [ -d "$ns" ] || exit 0
-mi="$ns/mountinfo"
+TUC_NS_MI="$ns/mountinfo"
+PATH="${0%/*}/ns:$PATH"
+export TUC_NS_MI PATH
 case "$1" in
-  umount)
-    [ "$2" = -l ] && shift
-    # like the kernel: only the top mount on the dir goes
-    n=$("$TUC_REAL_GREP" -n -F " $2 " "$mi" 2>/dev/null | tail -n 1)
-    [ -n "$n" ] || exit 1
-    sed "${n%%:*}d" "$mi" >"$mi.n"; cat "$mi.n" >"$mi"; rm -f "$mi.n"
-    ;;
+  umount | mount) exec "$@" ;;
   /system/bin/sh)
-    if [ "$4" = tucu ]; then
-      # the module's unmount script: every mount on each given dir goes
-      shift 4
-      for d in "$@"; do
-        [ -n "$d" ] || continue
-        "$TUC_REAL_GREP" -v " $d " "$mi" >"$mi.n"; cat "$mi.n" >"$mi"; rm -f "$mi.n"
-      done
-      exit 0
-    fi
-    [ -f "$5/$7" ] || exit 1
-    printf '1 1 0:1 / %s rw - tmpfs tmpfs rw\n' "$6" >>"$mi"
-    [ -n "$8" ] && [ -d "$8" ] && printf '1 1 0:1 / %s rw - tmpfs tmpfs rw\n' "$8" >>"$mi"
+    [ "$2" = -c ] || exit 1
+    s=$(printf '%s\n' "$3" | sed "s|/proc/self/mountinfo|\"\$TUC_NS_MI\"|g")
+    shift 3
+    exec sh -c "$s" "$@"
     ;;
 esac
-exit 0
+exit 1
 EOF
-  for t in chcon chown restorecon pkill; do
+  mkdir -p "$TUC_STUBS/ns"
+  # mount --bind <src> <dst> inside a fake namespace: one more mount on <dst>.
+  cat >"$TUC_STUBS/ns/mount" <<'EOF'
+#!/bin/sh
+printf 'ns-mount %s\n' "$*" >>"$TUC_CALLS"
+[ "$1" = --bind ] || [ "$1 $2" = "-o bind" ] || exit 1
+[ "$1" = --bind ] && shift || shift 2
+[ -d "$1" ] && [ -d "$2" ] || exit 1
+printf '1 1 0:1 / %s rw - tmpfs tmpfs rw\n' "$2" >>"$TUC_NS_MI"
+EOF
+  # umount [-l] <dir> inside a fake namespace: like the kernel, only the top
+  # mount on <dir> goes; none there is an error.
+  cat >"$TUC_STUBS/ns/umount" <<'EOF'
+#!/bin/sh
+printf 'ns-umount %s\n' "$*" >>"$TUC_CALLS"
+[ "$1" = -l ] && shift
+n=$("$TUC_REAL_GREP" -n -F " $1 " "$TUC_NS_MI" 2>/dev/null | tail -n 1)
+[ -n "$n" ] || exit 1
+sed "${n%%:*}d" "$TUC_NS_MI" >"$TUC_NS_MI.n"; cat "$TUC_NS_MI.n" >"$TUC_NS_MI"; rm -f "$TUC_NS_MI.n"
+EOF
+  "$TUC_REAL_CHMOD" 755 "$TUC_STUBS/ns/mount" "$TUC_STUBS/ns/umount"
+  for t in chcon chown restorecon pgrep pkill; do
     printf '#!/bin/sh\nprintf "%s %%s\\n" "$*" >>"$TUC_CALLS"\nexit 0\n' "$t" >"$TUC_STUBS/$t"
   done
   # No process is ever detached from a test.
   for t in setsid nohup; do
     printf '#!/bin/sh\nprintf "%s %%s\\n" "$*" >>"$TUC_CALLS"\nexit 1\n' "$t" >"$TUC_STUBS/$t"
   done
-  # pgrep zygote -> $TUC_ZYGOTE_PIDS (default: none).
-  cat >"$TUC_STUBS/pgrep" <<'EOF'
-#!/bin/sh
-[ "$1" = zygote ] && [ -n "${TUC_ZYGOTE_PIDS:-}" ] && { printf '%s\n' $TUC_ZYGOTE_PIDS; exit 0; }
-exit 1
-EOF
   # sleep returns at once: waits and settle delays cost nothing. Each call is
   # logged once a fake device exists.
   printf '#!/bin/sh\n[ -n "${TUC_CALLS:-}" ] && printf "sleep %%s\\n" "$*" >>"$TUC_CALLS"\nexit 0\n' >"$TUC_STUBS/sleep"
@@ -214,7 +228,7 @@ new_device() {
   : >"$TUC_CALLS"
   TUC_SDK="${1:-33}"
   export TUC_ROOT TUC_MOUNTS TUC_CALLS TUC_SDK TUC_REAL_CP TUC_REAL_CHMOD TUC_REAL_GREP
-  unset TUC_CP_FAIL_DEST TUC_CP_FAIL_MODE TUC_CP_FAIL_SRC TUC_GREP_FAIL TUC_MOUNT_FAIL TUC_ZYGOTE_PIDS TUC_BOOT_COMPLETED
+  unset TUC_CP_FAIL_DEST TUC_CP_FAIL_MODE TUC_CP_FAIL_SRC TUC_GREP_FAIL TUC_MOUNT_FAIL TUC_MOUNT_PROPAGATE TUC_BOOT_COMPLETED
   "$TUC_REAL_CP" "$TUC_REPO/post-fs-data.sh" "$TUC_REPO/service.sh" "$TUC_REPO/module.prop" "$TUC_MOD/"
   "$TUC_REAL_CP" "$TUC_REPO/sh/inject.sh" "$TUC_MOD/sh/"
   cat >"$TUC_MOD/sh/common.sh" <<EOF
@@ -231,6 +245,7 @@ LOCK_DIR="\$DATA_DIR/locks"
 STATS_LOCK="\$LOCK_DIR/stats.lock"
 CONFIG_LOCK="\$LOCK_DIR/config.lock"
 SYNC_LOCK="\$LOCK_DIR/sync.lock"
+WATCH_LOCK="\$LOCK_DIR/watch.lock"
 WATCH_PID_FILE="\$DATA_DIR/watcher.pid"
 INOTIFYD_PID_FILE="\$DATA_DIR/inotifyd.pid"
 WATCH_FIFO="\$DATA_DIR/watch.fifo"

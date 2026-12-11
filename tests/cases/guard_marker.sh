@@ -26,7 +26,8 @@ test_reset_clears_the_marker() {
   out=$(run_mod service.sh --reset-fail)
   assert_eq "$out" "rc=0" "reset rc"
   assert_no_file "$TUC_DATA/blocked" "marker removed by --reset-fail"
-  # A counter reset by hand (README: echo 0 > boot_fail_count) also counts.
+  # A counter set to 0 by hand (echo 0 > boot_fail_count) lifts the guard at
+  # the next boot.
   echo 3 >"$TUC_DATA/boot_fail_count"
   run_mod post-fs-data.sh
   echo 0 >"$TUC_DATA/boot_fail_count"

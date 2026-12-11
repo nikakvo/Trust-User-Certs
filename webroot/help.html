@@ -322,7 +322,7 @@
     <tr><td>exclude_hashes</td><td>a subject hash - the file name without <code>.0</code>: eight lowercase hex digits, other lines are ignored</td></tr>
     <tr><td>exclude_subjects</td><td>a grep basic regular expression (plain text matches as a substring; escape <code>.</code> <code>*</code> <code>[</code> <code>\</code> to match them literally) searched in the certificate body, PEM files decoded first (user and custom certificates only)</td></tr>
   </table></div>
-  <p>Both live in <code>/data/adb/trust-user-certs/</code>; lines starting with <code>#</code> are comments. They ship with a rule for AdGuard's personal intermediate CA, which conflicts when it sits in the system store. A certificate that is not in the store and matches a current rule is labelled <em>excluded by rule</em> in the list and does not count as a failure.</p>
+  <p>Both live in <code>/data/adb/trust-user-certs/</code>; lines starting with <code>#</code> are comments. They ship with a rule for AdGuard's personal intermediate CA, which conflicts when it sits in the system store. A certificate that is not in the store (or whose file name the store holds with other content, such as the stock certificate it replaced) and matches a current rule is labelled <em>excluded by rule</em> in the list and does not count as a failure.</p>
 </div>
 
 <!-- 8 -->
@@ -352,6 +352,7 @@
     <tr><td>Force Sync</td><td>one Live Sync pass (skipped while BLOCKED); also restarts the watcher if Live Sync is on but the watcher is gone</td></tr>
     <tr><td>Reset Fail Counter</td><td>clears the boot-loop guard</td></tr>
   </table></div>
+  <p>The <b>Action</b> button on the module's card in the root manager (Magisk v28+, KernelSU, APatch) shows the same status in text, names each certificate with a wrong file name and the name it needs, and runs one Force Sync. It never runs Force Inject, so it cannot lift the boot-loop guard. On plain Magisk it is the module's only button.</p>
 
   <h3>Log</h3>
   <p>Filterable by INFO / WARN / ERR / DBG. Log level <code>0</code> records errors only, <code>1</code> is normal, <code>2</code> adds debug detail.</p>
@@ -373,6 +374,7 @@
 <div class="cmd-row"><div class="cmd-main"><pre>su <span class="nw">-c</span> 'sh /<wbr>data/<wbr>adb/<wbr>modules/<wbr><span class="nw">trust-user-certs</span>/<wbr>service.sh <span class="sub"><span class="nw">--config</span> LIVE_SYNC 1</span>'</pre><div class="cmd-note">also starts / stops the watcher</div></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div>
 <div class="cmd-row"><div class="cmd-main"><pre>su <span class="nw">-c</span> 'sh /<wbr>data/<wbr>adb/<wbr>modules/<wbr><span class="nw">trust-user-certs</span>/<wbr>service.sh <span class="sub"><span class="nw">--config</span> LOG_LEVEL 2</span>'</pre></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div>
 <div class="cmd-row"><div class="cmd-main"><pre>su <span class="nw">-c</span> 'sh /<wbr>data/<wbr>adb/<wbr>modules/<wbr><span class="nw">trust-user-certs</span>/<wbr>service.sh <span class="sub"><span class="nw">--reset-fail</span></span>'</pre></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div>
+<div class="cmd-row"><div class="cmd-main"><pre>su <span class="nw">-c</span> 'sh /<wbr>data/<wbr>adb/<wbr>modules/<wbr><span class="nw">trust-user-certs</span>/<wbr>service.sh <span class="sub"><span class="nw">--help</span></span>'</pre><div class="cmd-note">every command (-h works too)</div></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div>
 </div>
   <p>Quick health check:</p>
   <div class="code-block"><div class="code-header"><span class="code-label">Quick health check</span><div class="code-header-right"><div class="code-dots"><span class="code-dot"></span><span class="code-dot"></span><span class="code-dot"></span></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div></div><div class="code-body"><pre>su <span class="nw">-c</span> 'sh /<wbr>data/<wbr>adb/<wbr>modules/<wbr><span class="nw">trust-user-certs</span>/<wbr>service.sh <span class="sub"><span class="nw">--status</span></span>' | grep <span class="nw">-E</span> 'INJECT_OK|WATCH|USER_|CUSTOM_'</pre></div></div>
@@ -390,7 +392,8 @@
 
   <h3>BLOCKED</h3>
   <p>Three boots in a row did not finish. Find the cause in the log, then press <strong>Reset Fail Counter</strong>, or:</p>
-  <div class="code-block"><div class="code-header"><span class="code-label">Reset the fail counter</span><div class="code-header-right"><div class="code-dots"><span class="code-dot"></span><span class="code-dot"></span><span class="code-dot"></span></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div></div><div class="code-body"><pre>su <span class="nw">-c</span> 'echo 0 &gt; /<wbr>data/<wbr>adb/<wbr><span class="nw">trust-user-certs</span>/<wbr>boot_fail_count'</pre></div></div>
+  <div class="code-block"><div class="code-header"><span class="code-label">Reset the fail counter</span><div class="code-header-right"><div class="code-dots"><span class="code-dot"></span><span class="code-dot"></span><span class="code-dot"></span></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div></div><div class="code-body"><pre>su <span class="nw">-c</span> 'sh /<wbr>data/<wbr>adb/<wbr>modules/<wbr><span class="nw">trust-user-certs</span>/<wbr>service.sh <span class="sub"><span class="nw">--reset-fail</span></span>'</pre></div></div>
+  <p>Setting <code>boot_fail_count</code> to 0 by hand lifts the guard only at the next boot.</p>
 
   <h3>Live Sync shows DEAD</h3>
   <p>Press <strong>Force Sync</strong> - it restarts the watcher - or toggle Live Sync off and on. A watcher started from here moves itself out of the manager app's cgroups, so closing the manager does not kill it.</p>
@@ -414,7 +417,7 @@
 <!-- 11 -->
 <div class="sec-title" id="uninstall">11 · uninstall</div>
 <div class="box">
-  <p>Removing the module in your root manager takes effect at the <strong>next reboot</strong>: the manager removes it early in that boot (before the module boot scripts run), so the overlay is never mounted again and the stock trust store is back. In a late-load root mode the system is already running at that point. <code>uninstall.sh</code> runs at that point: it stops anything left of Live Sync and deletes <code>/data/adb/trust-user-certs</code>.</p>
+  <p>Removing the module in your root manager takes effect at the <strong>next reboot</strong>: the manager removes it early in that boot (before the module boot scripts run), so the overlay is never mounted again and the stock trust store is back. In a late-load root mode the system is already running at that point. <code>uninstall.sh</code> runs at that point: it stops anything left of Live Sync and deletes <code>/data/adb/trust-user-certs</code>. The pre-v3 <code>/data/local/tmp/cert</code> is left alone.</p>
   <div class="note warn">
     That includes your <strong>custom certificates</strong>. Back them up first.
   </div>
@@ -427,6 +430,7 @@
   <pre class="file">/data/adb/modules/trust-user-certs/
 ├── post-fs-data.sh    <span class="cm">early boot: inject (≤13) or defer (≥14)</span>
 ├── service.sh         <span class="cm">boot flow, Live Sync, command interface</span>
+├── action.sh          <span class="cm">Action button: status, then one sync</span>
 ├── sh/common.sh       <span class="cm">paths, logging, locks, tools</span>
 ├── sh/inject.sh       <span class="cm">staging, mounting, verification</span>
 ├── customize.sh       <span class="cm">installer</span>

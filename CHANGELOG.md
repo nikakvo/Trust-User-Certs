@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+**Module**
+- Android 14+: the boot finds zygote by its command line, like the inject, so the deferred inject no longer waits out the 60 s zygote timeout where zygote64's process name is `main`.
+- Installing an update or removing the module unmounts a leftover `/mnt/tuc_stage` before removing it, instead of deleting the files inside it, which can be the ones the trust store shows.
+- A failed inject releases the staging mount in every namespace it reached.
+- A removed user certificate that had the file name and size of a stock certificate no longer stays in the trust store: the next sync puts the stock certificate back.
+- An `exclude_subjects` rule that drops a user certificate saved under a stock certificate's file name keeps that stock certificate in the trust store (also with no stock snapshot); `--status`, `--certs` and the WebUI show the user certificate as excluded.
+- A custom certificate with the file name of a user certificate stays in the trust store when an `exclude_subjects` rule matches only the user certificate.
+- The last rule in `exclude_hashes` or `exclude_subjects` also applies when the file has no final newline.
+- A line of only spaces or tabs in `exclude_subjects` is ignored like an empty line. Before, it matched every certificate.
+- Only regular files in Android's user certificate folder are staged. Before, a link there was followed, so the file it pointed at was copied into the trust store.
+- Where `mount` refuses the tmpfs mode option, the plain tmpfs is set to 0755 before any certificate is copied into it; one that cannot be set, or already holds a file, is unmounted and nothing is injected.
+- Removing the module no longer deletes `/data/local/tmp/cert`.
+
+**Live Sync**
+- Two Live Sync starts at the same moment no longer both run a watcher.
+- Turning Live Sync off while a watcher is starting waits for the start, or reports a failure and changes nothing.
+- Turning Live Sync off when the watcher does not stop within about 4 s also ends the processes it started.
+- A starting watcher that clears a dead sync's lock no longer also deletes the lock of a sync that took it right after.
+
+**Interface**
+- New Action button in the root manager (Magisk v28+, KernelSU, APatch), from `action.sh`: it shows the status, names each certificate with a wrong file name and the name Android needs, and runs one sync. It never lifts the bootloop guard.
+- `service.sh --help` (or `-h`) lists every command; an unknown command prints the same list before `rc=1`.
+- The WebUI labels log level 0 "errors only" instead of "off".
+- The README, the help page and the blocked-boot log line give `service.sh --reset-fail` as the way to lift the bootloop guard; setting `boot_fail_count` to 0 by hand lifts it only at the next boot.
+
+**Tests**
+- Behaviour tests for the Action button, the command line, Live Sync events and watcher stop, rule files, the user certificate folder, uninstall and the staging fixes.
+
 ## v5.4
 
 **Module**

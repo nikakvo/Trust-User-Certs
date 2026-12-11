@@ -28,15 +28,17 @@ log_tools
 
 migrate_legacy
 
-# Locks never survive a reboot.
+# Locks never survive a reboot, nor do the namespace result files of an
+# inject the reboot cut short.
 rm -rf "$LOCK_DIR"/*.lock 2>/dev/null
+rm -f "$LOCK_DIR"/ns_bind.* "$LOCK_DIR"/ns_unmount.* 2>/dev/null
 
 write_stats "BOOT_STAGE=post-fs-data" "LIVESYNC_STATUS=stopped" "LIVESYNC_PID=0"
 
 FAIL_COUNT=$(read_fail_count)
 if [ "$FAIL_COUNT" -ge "$FAIL_LIMIT" ]; then
   log_error "Boot fail counter is $FAIL_COUNT (limit $FAIL_LIMIT) - injection disabled to prevent a bootloop."
-  log_error "Reset it from the WebUI or with: echo 0 > $FAIL_FILE"
+  log_error "Reset it from the WebUI or with: sh $MODDIR/service.sh --reset-fail"
   printf '%s\n' "$FAIL_COUNT" >"$BLOCK_MARKER" 2>/dev/null ||
     log_error "Could not write $BLOCK_MARKER"
   write_stats "INJECT_OK=0" "BLOCKED=1"

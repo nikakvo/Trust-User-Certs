@@ -24,9 +24,10 @@ Install and remove certificates the normal way in Android Settings; with Live Sy
 - **Removal propagates** - deleting a certificate removes it from the system store on the next sync, because the set is rebuilt from a pristine snapshot of the OS store
 - **Custom certificates** - a root-only drop-in directory, watched by Live Sync
 - **Web UI** - status, certificate list, Live Sync toggle, log level, actions, a filterable log and a built-in **help page**
+- **Action button** - in the root manager's module list (Magisk v28+, KernelSU, APatch): shows the status (naming each certificate with a wrong file name and the name it needs) and runs one sync, also where there is no WebUI
 - **Bootloop protection** - the fail counter is cleared only after `sys.boot_completed`, so it reflects an actual survived boot
 - **Configurable exclusion rules** - by subject hash or by a substring of the certificate body (ships with an AdGuard rule)
-- **No unchecked dependencies** - `nsenter`, `pgrep`, `pkill`, `setsid`, `stat`, `mkfifo` and `base64` are resolved at runtime with a busybox fallback and, where possible, a pure-shell implementation
+- **No unchecked dependencies** - `nsenter`, `setsid`, `nohup`, `pgrep`, `pkill`, `stat`, `base64`, `mkfifo`, `od`, `awk` and `md5sum` are resolved at runtime with a busybox fallback and, where possible, a pure-shell implementation
 
 ---
 
@@ -35,7 +36,7 @@ Install and remove certificates the normal way in Android Settings; with Live Sy
 - KernelSU, SukiSU-Ultra, APatch or Magisk
 - Android 7+ (SDK 24+)
 - A busybox with `inotifyd` for event-driven Live Sync - every current Magisk, KernelSU, SukiSU and APatch busybox has one. Without it Live Sync polls every 30 s
-- **The WebUI needs a root manager that provides the `ksu` JavaScript bridge** - KernelSU, SukiSU, APatch or MMRL. Plain Magisk has no built-in WebUI; the module itself works there, but the interface is only reachable through MMRL or KsuWebUIStandalone.
+- **The WebUI needs a root manager that provides the `ksu` JavaScript bridge** - KernelSU, SukiSU, APatch or MMRL. Plain Magisk has no built-in WebUI; the module itself works there, but the interface is only reachable through MMRL or KsuWebUIStandalone. The module's **Action** button (Magisk v28+) shows the status and runs one sync without it.
 
 Zygisk is **not** required. The module enters the zygote mount namespaces itself with `nsenter`.
 
@@ -146,6 +147,7 @@ PIDs from a file are never trusted on their own: a process counts as the watcher
 /data/adb/modules/trust-user-certs/
 ├── post-fs-data.sh     - early boot injection (Android <= 13) or defer flag
 ├── service.sh          - boot flow, Live Sync watcher, UI command interface
+├── action.sh           - the manager's Action button: status, then one sync
 ├── customize.sh        - installer
 ├── uninstall.sh        - cleanup and overlay teardown
 ├── sh/
@@ -163,7 +165,7 @@ PIDs from a file are never trusted on their own: a process counts as the watcher
 ├── certs/              - your custom certificates
 ├── base_certs/         - pristine snapshot of the OS trust store
 ├── cert_stage/         - the merged set that gets mounted
-├── locks/              - sync / stats / config locks
+├── locks/              - sync / stats / config / watcher locks
 ├── exclude_hashes      - exclusion rules by subject hash
 ├── exclude_subjects    - exclusion rules by certificate body pattern
 ├── watcher.pid         - runtime only, cleared at boot
@@ -211,7 +213,7 @@ Certificates matched by a rule are kept out of the system store.
 - `exclude_hashes` - one subject hash per line (the part before `.0`: eight lowercase hex digits; other lines are ignored)
 - `exclude_subjects` - one pattern per line (a grep basic regular expression, so plain text matches as a substring; escape `.`, `*`, `[` and `\` to match them literally), matched against the certificate body (a PEM file is decoded first); only user and custom certificates are scanned
 
-Lines starting with `#` are ignored. Both files ship with a rule for AdGuard's personal intermediate CA, which conflicts when present in the system store. A certificate that is not in the store and matches a current rule is labelled *excluded by rule* and does not count as a failure; one added since the last sync shows as not trusted until it is synced.
+Lines starting with `#` are ignored. Both files ship with a rule for AdGuard's personal intermediate CA, which conflicts when present in the system store. A certificate that is not in the store (or whose file name the store holds with other content, such as the stock certificate it replaced) and matches a current rule is labelled *excluded by rule* and does not count as a failure; one added since the last sync shows as not trusted until it is synced.
 
 ---
 
@@ -231,6 +233,7 @@ su -c 'sh /data/adb/modules/trust-user-certs/service.sh --watch-stop'
 su -c 'sh /data/adb/modules/trust-user-certs/service.sh --config LIVE_SYNC 1'  # also starts/stops the watcher
 su -c 'sh /data/adb/modules/trust-user-certs/service.sh --config LOG_LEVEL 2'
 su -c 'sh /data/adb/modules/trust-user-certs/service.sh --reset-fail'  # lift the bootloop guard (rc=1 if the counter cannot be written or the guard stays active)
+su -c 'sh /data/adb/modules/trust-user-certs/service.sh --help'  # every command (-h works too)
 ```
 
 Quick health check:
@@ -256,8 +259,10 @@ The overlay is active but not every user or custom certificate is trusted: one d
 The bootloop guard tripped after three boots that did not complete. Until it is lifted nothing injects on its own: Live Sync and Force Sync skip, only Force Inject (which lifts the guard when it succeeds) injects. Press Reset Fail Counter, or:
 
 ```sh
-su -c 'echo 0 > /data/adb/trust-user-certs/boot_fail_count'
+su -c 'sh /data/adb/modules/trust-user-certs/service.sh --reset-fail'
 ```
+
+Setting `boot_fail_count` to 0 by hand lifts the guard only at the next boot.
 
 **Live Sync shows DEAD**
 Press Force Sync - it restarts the watcher - or toggle Live Sync off and on. A watcher started from the UI moves itself out of the manager app's cgroups, so closing the manager does not kill it.
@@ -281,7 +286,7 @@ The root manager did not provide a working `ksu` JavaScript bridge. Open the mod
 
 ## Uninstalling
 
-Removing the module takes effect at the next reboot: the root manager removes it early in that boot (its post-fs-data stage, before the module boot scripts run), so the overlay is never mounted again and apps see the stock trust store. In a late-load root mode the system is already running at that point, and a late load repeated in the same session can find the overlay still mounted. `uninstall.sh` runs at that point; it stops anything left of Live Sync, unmounts any overlay still there and deletes `/data/adb/trust-user-certs`, **including any custom certificates**. Your user certificates in Android Settings are untouched.
+Removing the module takes effect at the next reboot: the root manager removes it early in that boot (its post-fs-data stage, before the module boot scripts run), so the overlay is never mounted again and apps see the stock trust store. In a late-load root mode the system is already running at that point, and a late load repeated in the same session can find the overlay still mounted. `uninstall.sh` runs at that point; it stops anything left of Live Sync, unmounts any overlay still there and deletes `/data/adb/trust-user-certs`, **including any custom certificates**. Your user certificates in Android Settings are untouched, and so is the pre-v3 `/data/local/tmp/cert`.
 
 ---
 

@@ -5,19 +5,7 @@
 # the WebUI calls. All commands print machine-readable "key=value" lines so the
 # UI needs exactly one root call per refresh instead of a dozen.
 #
-# Usage:
-#   service.sh                      boot flow (called by Magisk/KSU/APatch)
-#   service.sh --status             one-shot status dump
-#   service.sh --certs              user/custom certificates, base64 encoded
-#   service.sh --log [lines]        tail of the service log
-#   service.sh --clear-log
-#   service.sh --force-inject
-#   service.sh --sync               (alias: --live-sync-trigger)
-#   service.sh --watch              run the watcher in the foreground
-#   service.sh --watch-start        spawn the watcher detached
-#   service.sh --watch-stop
-#   service.sh --config KEY VALUE   LIVE_SYNC=0|1, LOG_LEVEL=0|1|2
-#   service.sh --reset-fail
+# Usage: service.sh --help (the list is in usage() below).
 
 MODDIR="${0%/*}"
 case "$MODDIR" in
@@ -266,7 +254,15 @@ poll_loop() {
 
 # ── The watcher itself ────────────────────────────────────────────────────────
 run_watcher() {
+  # Check and PID file write under one lock: two starters at once would both
+  # pass the check, and the one whose PID is overwritten could never be
+  # stopped.
+  if ! lock_acquire "$WATCH_LOCK" 5; then
+    log_warn "Another watcher start or stop is running - not starting a watcher"
+    return 0
+  fi
   if watcher_is_running && [ "$(watcher_pid)" != "$$" ]; then
+    lock_release "$WATCH_LOCK"
     log_warn "Watcher already running (pid $(watcher_pid)) - not starting a second one"
     return 0
   fi
@@ -276,9 +272,12 @@ run_watcher() {
   # owner would ignore it.
   trap 'watcher_shutdown' TERM INT HUP
   echo "$$" >"$WATCH_PID_FILE"
+  lock_release "$WATCH_LOCK"
 
-  # Never inherit a lock from a process that died mid-sync.
-  lock_is_held "$SYNC_LOCK" || lock_release "$SYNC_LOCK"
+  # Never inherit a lock from a process that died mid-sync: lock_is_held
+  # drops a dead owner's lock itself. Nothing more is removed, as a sync may
+  # take the lock the moment the stale one is gone.
+  lock_is_held "$SYNC_LOCK"
 
   if ev_setup; then
     # No CHLD trap on purpose: in busybox ash a CHLD trap that fires while
@@ -328,6 +327,16 @@ cmd_watch_start() {
 }
 
 cmd_watch_stop() {
+  # From the PID file read to its removal under WATCH_LOCK: a start
+  # writing its PID in between would leave a watcher nothing can find. A stop
+  # that cannot take the lock touches nothing and reports a failure, since
+  # stopping without it is the race itself.
+  if ! lock_acquire "$WATCH_LOCK" 5; then
+    log_error "Another watcher start or stop holds $WATCH_LOCK - Live Sync not stopped, try again"
+    echo "watcher=failed"
+    echo "rc=1"
+    return 1
+  fi
   _p=$(watcher_pid)
   if pid_is "$_p" "$WATCHER_ID"; then
     kill "$_p" 2>/dev/null
@@ -339,8 +348,10 @@ cmd_watch_stop() {
       _i=$((_i + 1))
     done
     if pid_alive "$_p"; then
-      kill -9 "$_p" 2>/dev/null
+      # Children first: they are found by parent pid, and a dead watcher's
+      # children belong to init.
       kill_children "$_p" KILL
+      kill -9 "$_p" 2>/dev/null
       log_warn "Watcher (pid $_p) ignored TERM - killed"
     fi
   fi
@@ -348,6 +359,7 @@ cmd_watch_stop() {
   _ip=$(read_pid_file "$INOTIFYD_PID_FILE")
   inotifyd_is "$_ip" && kill "$_ip" 2>/dev/null
   watcher_clear_runtime
+  lock_release "$WATCH_LOCK"
   write_stats "LIVESYNC_STATUS=stopped" "LIVESYNC_PID=0"
   echo "watcher=stopped"
   echo "rc=0"
@@ -458,6 +470,7 @@ cmd_config() {
       ;;
   esac
 
+  _cf_old=$(read_cfg "$1")
   write_cfg "$1" "$2" || {
     echo "rc=1"
     return 1
@@ -472,19 +485,27 @@ cmd_config() {
       cmd_watch_start
       return $?
     else
+      # Off is written first, so no sync restarts the watcher meanwhile. A
+      # stop that failed left it running: the config says on again.
       cmd_watch_stop
-      return $?
+      _cf_rc=$?
+      if [ "$_cf_rc" != 0 ] && [ "$_cf_old" = 1 ]; then
+        write_cfg LIVE_SYNC 1 || log_error "Live Sync still runs, but LIVE_SYNC=1 could not be written back"
+      fi
+      return $_cf_rc
     fi
   fi
   echo "rc=0"
   return 0
 }
 
-# cert_is_excluded <file> <store> - dropped by a rule: not in the store and
-# matched by the rules themselves. The stage is not read: a sync may be
-# rebuilding it, and it is older than a certificate added since the last sync.
+# cert_is_excluded <file> <store> - dropped by a rule: not in the store (or
+# the store holds other content under its name, such as the stock certificate
+# it shadowed) and matched by the rules themselves. The stage is not read: a
+# sync may be rebuilding it, and it is older than a certificate added since
+# the last sync.
 cert_is_excluded() {
-  [ ! -f "$2/${1##*/}" ] && cert_excluded "$1"
+  { [ ! -f "$2/${1##*/}" ] || ! cmp -s "$1" "$2/${1##*/}" 2>/dev/null; } && cert_excluded "$1"
 }
 
 cmd_status() {
@@ -605,10 +626,10 @@ cmd_certs() {
       _n=$((_n + 1))
       [ "$_n" -gt "$CERTS_MAX" ] && continue
       _base="${_f##*/}"
-      if [ -f "$_store/$_base" ]; then
-        _t=1
-      elif cert_is_excluded "$_f" "$_store"; then
+      if cert_is_excluded "$_f" "$_store"; then
         _t=x
+      elif [ -f "$_store/$_base" ]; then
+        _t=1
       else
         _t=0
       fi
@@ -711,6 +732,26 @@ boot_flow() {
   fi
 }
 
+# ── Usage ─────────────────────────────────────────────────────────────────────
+usage() {
+  printf '%s\n' \
+    'Usage: service.sh [command]' \
+    '  (none)              boot flow (called by Magisk/KSU/APatch)' \
+    '  --status            one-shot status dump (key=value lines)' \
+    '  --certs             user/custom certificates, base64 encoded' \
+    '  --b64cmd            the base64 command the WebUI pipes its output through' \
+    '  --log [lines]       tail of the service log (default 400)' \
+    '  --clear-log         empty the service log' \
+    '  --force-inject      refresh the overlay, rebuilding it if verification fails' \
+    '  --sync              one Live Sync pass (alias: --live-sync-trigger)' \
+    '  --watch             run the Live Sync watcher in the foreground' \
+    '  --watch-start       spawn the watcher detached' \
+    '  --watch-stop        stop the watcher' \
+    '  --config KEY VALUE  LIVE_SYNC=0|1, LOG_LEVEL=0|1|2' \
+    '  --reset-fail        lift the bootloop guard' \
+    '  --help, -h          this text'
+}
+
 # ── Dispatch ──────────────────────────────────────────────────────────────────
 case "$1" in
   --status) cmd_status ;;
@@ -725,9 +766,14 @@ case "$1" in
   --watch-stop) cmd_watch_stop ;;
   --config) cmd_config "$2" "$3" ;;
   --reset-fail) cmd_reset_fail ;;
+  --help | -h)
+    usage
+    echo "rc=0"
+    ;;
   '') boot_flow ;;
   *)
     echo "unknown command: $1"
+    usage
     echo "rc=1"
     exit 1
     ;;

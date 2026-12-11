@@ -13,6 +13,25 @@ test_removed_user_cert_with_a_stock_name_is_replaced() {
   assert_eq "$(cat "$TUC_APEX/0000000a.0")" "stock 0000000a" "stock version back"
 }
 
+# The same with a user certificate as long as the stock one: the store's copy
+# is compared by content, not only by size, once the user file is gone.
+test_removed_same_size_user_cert_with_a_stock_name_is_replaced() {
+  for sdk in 33 34; do
+    new_device "$sdk"
+    mkdir -p "$TUC_USER"
+    printf 'other 0000000a\n' >"$TUC_USER/0000000a.0"
+    run_mod post-fs-data.sh
+    run_mod service.sh
+    store=$TUC_SYS
+    [ "$sdk" = 34 ] && store=$TUC_APEX
+    assert_eq "$(cat "$store/0000000a.0")" "other 0000000a" "SDK $sdk: precondition: user version live"
+    rm -f "$TUC_USER/0000000a.0"
+    out=$(run_mod service.sh --sync)
+    assert_eq "$out" "rc=0" "SDK $sdk: sync rc"
+    assert_eq "$(cat "$store/0000000a.0")" "stock 0000000a" "SDK $sdk: stock version back"
+  done
+}
+
 test_size_check_without_awk() {
   new_device 33
   mkdir -p "$TUC_ROOT/a" "$TUC_ROOT/b" "$TUC_ROOT/d"

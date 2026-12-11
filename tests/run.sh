@@ -23,7 +23,7 @@ skip() { SKIP=$((SKIP + 1)); printf 'skip %s\n' "$1"; }
 cd "$TUC_REPO" || exit 1
 
 # -- Syntax --
-for f in customize.sh post-fs-data.sh service.sh uninstall.sh sh/*.sh \
+for f in action.sh customize.sh post-fs-data.sh service.sh uninstall.sh sh/*.sh \
   META-INF/com/google/android/update-binary tests/*.sh tests/cases/*.sh; do
   [ -f "$f" ] || continue
   if sh -n "$f" 2>"$TUC_WORK/err"; then ok "sh -n $f"; else ko "sh -n $f: $(cat "$TUC_WORK/err")"; fi
@@ -31,7 +31,7 @@ done
 
 # Device shells: the root manager and the WebUI may run the module scripts
 # under mksh or toybox sh. Checked when one is installed, else one skip each.
-MODULE_SH="customize.sh post-fs-data.sh service.sh uninstall.sh sh/common.sh sh/inject.sh"
+MODULE_SH="action.sh customize.sh post-fs-data.sh service.sh uninstall.sh sh/common.sh sh/inject.sh"
 if command -v mksh >/dev/null 2>&1; then
   for f in $MODULE_SH; do
     if mksh -n "$f" 2>"$TUC_WORK/err"; then ok "mksh -n $f"; else ko "mksh -n $f: $(cat "$TUC_WORK/err")"; fi

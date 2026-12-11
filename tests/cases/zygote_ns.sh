@@ -91,10 +91,22 @@ test_stacked_mount_is_trimmed() {
 test_bind_skips_a_namespace_without_the_new_set() {
   blocked_boot_34
   # A namespace that does not see the staging tmpfs must not get the empty
-  # dir bound over its trust store: the stub binds only if the probe exists.
+  # dir bound over its trust store. There the staging path is an empty dir.
+  mkdir -p "$TUC_ROOT/mnt/tuc_stage"
   in_mod 'ns_bind 5001 no-such-file ""'
   assert_eq "$?" 1 "ns_bind rc without the new set"
   assert_no_grep " $TUC_APEX " "$TUC_ROOT/proc/5001/mountinfo" "bound without the new set"
+}
+
+test_unmount_clears_every_namespace() {
+  blocked_boot_34
+  run_mod service.sh --force-inject >/dev/null
+  # a second bind stacked in one app namespace
+  printf '7 1 0:7 / %s rw - tmpfs tmpfs rw\n' "$TUC_APEX" >>"$TUC_ROOT/proc/5000/mountinfo"
+  in_mod 'unmount_apex_overlay ""'
+  for p in 1 3052 5000 5001; do
+    assert_no_grep " $TUC_APEX " "$TUC_ROOT/proc/$p/mountinfo" "overlay left in pid $p"
+  done
 }
 
 test_verify_fails_without_the_zygote_overlay() {
@@ -159,4 +171,39 @@ test_ns_lists_without_awk_match() {
   b=$(in_mod 'CMD_AWK=""; ns_pids' | tr '\n' ' ')
   assert_eq "$b" "$a" "shell fallback gives the same namespaces"
   assert_eq "$a" "1 3052 5000 5001 " "namespaces"
+}
+
+# The staging tmpfs propagates into init and zygote64 when it is mounted (seen
+# on the phone). An inject that fails after that point must release it there
+# too, not only in its own namespace.
+staging_propagates() {
+  blocked_boot_34
+  TUC_MOUNT_PROPAGATE="$TUC_ROOT/proc/1/mountinfo $TUC_ROOT/proc/3052/mountinfo"
+  export TUC_MOUNT_PROPAGATE
+}
+
+test_failed_copy_releases_the_staging_mount_everywhere() {
+  staging_propagates
+  TUC_CP_FAIL_DEST=tuc_stage TUC_CP_FAIL_MODE=partial
+  export TUC_CP_FAIL_DEST TUC_CP_FAIL_MODE
+  out=$(run_mod service.sh --force-inject)
+  unset TUC_CP_FAIL_DEST TUC_CP_FAIL_MODE
+  assert_eq "$out" "rc=1" "force inject rc"
+  for p in 1 3052; do
+    assert_no_grep " $TUC_ROOT/mnt/tuc_stage " "$TUC_ROOT/proc/$p/mountinfo" "staging mount left in pid $p"
+  done
+  assert_no_grep " $TUC_ROOT/mnt/tuc_stage " "$TUC_MOUNTS" "staging mount left"
+}
+
+test_failed_bind_releases_the_staging_mount_everywhere() {
+  staging_propagates
+  TUC_MOUNT_FAIL=bind
+  export TUC_MOUNT_FAIL
+  out=$(run_mod service.sh --force-inject)
+  unset TUC_MOUNT_FAIL
+  assert_eq "$out" "rc=1" "force inject rc"
+  for p in 1 3052; do
+    assert_no_grep " $TUC_ROOT/mnt/tuc_stage " "$TUC_ROOT/proc/$p/mountinfo" "staging mount left in pid $p"
+  done
+  assert_no_grep " $TUC_ROOT/mnt/tuc_stage " "$TUC_MOUNTS" "staging mount left"
 }

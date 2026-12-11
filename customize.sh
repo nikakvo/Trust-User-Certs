@@ -104,7 +104,12 @@ EOF
   # The bootloop guard's marker goes with the counter (see post-fs-data.sh).
   rm -f "$DATA_DIR/blocked" 2>/dev/null
   rm -rf "$LOCK_DIR"/*.lock 2>/dev/null
-  rm -rf /mnt/tuc_instaler /mnt/tuc_stage 2>/dev/null
+  # A staging dir still mounted can be the tmpfs bound over the trust store
+  # (see uninstall.sh): unmounted first, never deleted while mounted.
+  for _d in /mnt/tuc_instaler /mnt/tuc_stage; do
+    umount -l "$_d" 2>/dev/null
+    grep -q " $_d " /proc/mounts 2>/dev/null || rm -rf "$_d" 2>/dev/null
+  done
 
   # ── Permissions ───────────────────────────────────────────────────────────
   set_perm_recursive "$MODPATH" 0 0 0755 0644

@@ -22,6 +22,9 @@ LOCK_DIR="$DATA_DIR/locks"
 STATS_LOCK="$LOCK_DIR/stats.lock"
 CONFIG_LOCK="$LOCK_DIR/config.lock"
 SYNC_LOCK="$LOCK_DIR/sync.lock"
+# Held by a watcher start from its running check to its pid file write, and
+# by --watch-stop from its pid file read to its runtime clear.
+WATCH_LOCK="$LOCK_DIR/watch.lock"
 WATCH_PID_FILE="$DATA_DIR/watcher.pid"
 # Live Sync runtime files (removed at every boot, never trusted across one).
 INOTIFYD_PID_FILE="$DATA_DIR/inotifyd.pid"
@@ -36,7 +39,8 @@ BASE_CERT_DIR="$DATA_DIR/base_certs"
 
 # Root-only drop-in dir for manually added certificates.
 CUSTOM_CERT_DIR="$DATA_DIR/certs"
-# Pre-v3 location - world-writable by the shell user, migrated away on boot.
+# Pre-v3 location - writable by any adb shell: never imported, only reported
+# (migrate_legacy) and left alone, also by uninstall.sh.
 LEGACY_CUSTOM_CERT_DIR="/data/local/tmp/cert"
 
 USER_CERT_DIR="/data/misc/user/0/cacerts-added"
@@ -444,23 +448,6 @@ pids_with_mount() {
     done
   fi
   unset _pm_d _pm_files _pm_p _pm_f
-  return 0
-}
-
-# list_pids_by_name <substring> - pgrep, or /proc walked by hand.
-list_pids_by_name() {
-  if [ -n "$CMD_PGREP" ]; then
-    $CMD_PGREP "$1" 2>/dev/null
-    return 0
-  fi
-  for _lp_d in /proc/[0-9]*; do
-    [ -r "$_lp_d/comm" ] || continue
-    { read -r _lp_c <"$_lp_d/comm"; } 2>/dev/null || continue
-    case "$_lp_c" in
-      *"$1"*) printf '%s\n' "${_lp_d#/proc/}" ;;
-    esac
-  done
-  unset _lp_d _lp_c
   return 0
 }
 
@@ -881,10 +868,12 @@ wait_for_prop() { # wait_for_prop <prop> <value> <timeout>
   return 1
 }
 
+# Found by argv0 like the namespace work: a pgrep by name misses zygote64
+# where its process name is "main".
 wait_for_zygote() { # wait_for_zygote <timeout>
   _wz_i=0
   while [ "$_wz_i" -lt "$1" ]; do
-    if [ -n "$(list_pids_by_name zygote)" ]; then
+    if [ -n "$(zygote_pids)" ]; then
       printf '%s' "$_wz_i"
       unset _wz_i
       return 0
