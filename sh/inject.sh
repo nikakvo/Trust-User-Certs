@@ -10,9 +10,11 @@
 # is missing or has another size. A full /data or tmpfs can leave a file out,
 # empty or cut part way. A link in the user dir is no file of that source (the
 # stage skips it); a link anywhere else counts by its target, as cp copies it.
+# Android's empty mark in the user dir (user_mark) is not expected either: a
+# stock certificate of that name stays.
 # One wc per directory and one awk in all; without any awk, a slower loop with
 # one wc per file.
-_sm_src() { [ -f "$1" ] && { [ "${1%/*}" != "$USER_CERT_DIR" ] || [ ! -L "$1" ]; }; }
+_sm_src() { [ -f "$1" ] && { [ "${1%/*}" != "$USER_CERT_DIR" ] || { [ ! -L "$1" ] && [ -s "$1" ]; }; }; }
 sizes_match() {
   _sm_dst="$1"
   shift
@@ -79,6 +81,28 @@ sizes_match() {
   fi
   unset _sm_dst _sm_d _sm_out _sm_n
   return "$_sm_rc"
+}
+
+# ── What the trust store was built from ───────────────────────────────────────
+# Directory mtimes change on create/delete/rename; file mtimes and sizes catch
+# an in-place overwrite (cp -f into the custom dir).
+poll_fingerprint() {
+  if [ -n "$CMD_STAT" ]; then
+    $CMD_STAT -c '%n %Y %s' "$USER_CERT_DIR" "$USER_CERT_DIR"/* \
+      "$CUSTOM_CERT_DIR" "$CUSTOM_CERT_DIR"/* 2>/dev/null
+  else
+    ls -la "$USER_CERT_DIR" "$CUSTOM_CERT_DIR" 2>/dev/null
+  fi
+}
+
+# change_missed - true if the certificates changed after the trust store was
+# last built (Live Sync was off, or the watcher had not started yet), or that
+# build failed. Only for an overlay that is mounted: a starting watcher
+# refreshes one, it never mounts one on its own.
+change_missed() {
+  guard_blocked && return 1
+  is_mounted "$(trust_store_dir)" || return 1
+  [ "$(cat "$SYNC_STATE_FILE" 2>/dev/null)" != "$(poll_fingerprint)" ]
 }
 
 # ── Pristine snapshot of the OS trust store ───────────────────────────────────
@@ -180,6 +204,7 @@ remove_conflicting_certs() {
         # user one a custom one replaced) is staged again.
         for _rc_low in "$USER_CERT_DIR" "$_rc_stock"; do
           [ "$_rc_low" != "$_rc_src" ] && [ -f "$_rc_low/$_rc_base" ] && [ ! -L "$_rc_low/$_rc_base" ] || continue
+          user_mark "$_rc_low/$_rc_base" && [ -f "$_rc_stock/$_rc_base" ] && continue
           [ "$_rc_low" = "$USER_CERT_DIR" ] && rule_subject_match "$_rc_low/$_rc_base" >/dev/null && continue
           # The live store (no snapshot) can hold the excluded cert itself.
           [ "$_rc_low" != "$BASE_CERT_DIR" ] && cmp -s "$_rc_low/$_rc_base" "$_rc_f" 2>/dev/null && continue
@@ -267,6 +292,14 @@ copy_custom_certs() {
     fi
     cp -f "$_cc_f" "$_cc_dst"/ 2>/dev/null
   done
+  # After the copies: <hash>.0 can come later in the list than <hash>.10.
+  # cert_gap first: it starts no program and is false for every normal name,
+  # cert_name_ok computes the subject hash again (this runs at every sync).
+  for _cc_f in "$CUSTOM_CERT_DIR"/*; do
+    [ -f "$_cc_f" ] && _cc_hash=$(cert_gap "$_cc_f" "$_cc_dst") && cert_name_ok "$_cc_f" || continue
+    _cc_base="${_cc_f##*/}"
+    log_warn "Custom cert '$_cc_base' has a number Android never reaches - rename it to ${_cc_base%.*}.$_cc_hash"
+  done
 
   log_debug "Custom certs staged from $CUSTOM_CERT_DIR"
   unset _cc_dst _cc_f _cc_base _cc_hash
@@ -278,6 +311,11 @@ copy_custom_certs() {
 # leave the trust store alone: sync_store deletes whatever is not staged, and
 # a mount of a short stage would hide the stock certificates from every app.
 stage_certs() {
+  # Taken before anything is read, so a change made meanwhile differs from
+  # it. Kept only once verify_inject finds the store right.
+  rm -f "$SYNC_STATE_FILE" 2>/dev/null
+  SYNC_STATE=$(poll_fingerprint)
+
   refresh_base_certs || return 1
 
   mkdir -p "$CERT_STAGE" 2>/dev/null
@@ -298,6 +336,9 @@ stage_certs() {
     # every app reads (a FIFO would block the copy).
     for _sc_f in "$USER_CERT_DIR"/*; do
       if [ -f "$_sc_f" ] && [ ! -L "$_sc_f" ]; then
+        # A mark is staged only where no stock certificate has that name:
+        # without a file there, Android would not look at the next number.
+        user_mark "$_sc_f" && [ -f "$CERT_STAGE/${_sc_f##*/}" ] && continue
         cp -f "$_sc_f" "$CERT_STAGE"/ 2>/dev/null
       elif [ -e "$_sc_f" ] || [ -L "$_sc_f" ]; then
         log_warn "User cert '${_sc_f##*/}' is not a regular file - skipped"
@@ -382,9 +423,10 @@ store_fill() {
         $CMD_MD5SUM "$_sf_store"/* 2>/dev/null
       } | $CMD_AWK '
         $0 == "--" { st = 1; next }
-        { n = $NF; sub(/.*\//, "", n) }
-        !st { h[n] = $1; c++; next }
-        { s[n] = $1 }
+        # "<32 hex digits>  <path>": by position, a name can hold blanks.
+        { n = substr($0, 35); sub(/.*\//, "", n); m = substr($0, 1, 32) }
+        !st { h[n] = m; c++; next }
+        { s[n] = m }
         END {
           print c + 0
           for (n in h) if (!(n in s) || s[n] != h[n]) print n
@@ -400,8 +442,8 @@ store_fill() {
         _sf_one "${_sf_f##*/}"
       done
     else
-      for _sf_n in $_sf_cand; do
-        _sf_one "$_sf_n"
+      printf '%s\n' "$_sf_cand" | while IFS= read -r _sf_n; do
+        [ -n "$_sf_n" ] && _sf_one "$_sf_n"
       done
     fi
   fi
@@ -423,6 +465,8 @@ store_fill() {
 # Every user certificate must be visible in the live store, and the store must
 # not be smaller than the base system set. Without this the module used to
 # report success even when every single mount had failed.
+# On Android 14+ an overlay missing in a zygote or in system_server is mounted
+# there first (ns_heal); refreshing the files alone never reached it.
 verify_inject() {
   _vi_store=$(trust_store_dir)
   _vi_want=$(count_files "$CERT_STAGE")
@@ -432,7 +476,7 @@ verify_inject() {
 
   if [ -d "$USER_CERT_DIR" ]; then
     for _vi_f in "$USER_CERT_DIR"/*; do
-      [ -f "$_vi_f" ] || continue
+      [ -f "$_vi_f" ] && ! user_mark "$_vi_f" || continue
       # Certificates dropped by an exclusion rule are absent from the stage on
       # purpose - they must not count as a verification failure.
       [ -f "$CERT_STAGE/${_vi_f##*/}" ] || continue
@@ -459,18 +503,31 @@ verify_inject() {
   # Android 14+: apps are forked from the zygotes, so the overlay must be a
   # mount point in their namespaces too. The caller's namespace alone proves
   # nothing: a bind that missed zygote64 still looked like "Verify OK" here.
+  # system_server is forked once per boot and is not replaced like an app, so
+  # it is looked at as well. Missing only there is a warning, not a failure:
+  # the apps have the certificates, and only a restart can help it then.
   _vi_zmiss=""
   if [ "$SDK" -ge 34 ]; then
-    for _vi_z in $(zygote_pids); do
-      ns_has_mount "$_vi_z" "$APEX_CONSCRYPT_DIR" || _vi_zmiss="$_vi_zmiss $_vi_z"
-    done
-    [ -n "$_vi_zmiss" ] && _vi_ctext="$_vi_ctext, no overlay in zygote pid$_vi_zmiss"
+    _vi_z=$(pids_without_overlay zygote zygote64 system_server)
+    if [ -n "$_vi_z" ]; then
+      ns_heal "$_vi_z"
+      _vi_zmiss=$(pids_without_overlay zygote zygote64)
+      _vi_z=$(pids_without_overlay system_server)
+      [ -n "$_vi_z" ] &&
+        log_warn "system_server (pid $_vi_z) still uses the stock trust store - restart the phone"
+    fi
+    [ -n "$_vi_zmiss" ] && _vi_ctext="$_vi_ctext, no overlay in zygote pid $_vi_zmiss"
   fi
 
   if [ "$_vi_want" -gt 0 ] && [ "$_vi_have" -ge "$_vi_want" ] && [ -z "$_vi_zmiss" ] &&
     [ "$_vi_found" -eq "$_vi_users" ] && [ "$_vi_cfound" -eq "$_vi_cust" ]; then
     log_info "Verify OK - $_vi_have certs live, $_vi_found/$_vi_users user certs trusted$_vi_ctext"
     write_stats "INJECT_OK=1" "INJECT_COUNT=$_vi_have" "LAST_INJECT=$(date +%s)"
+    if [ -n "${SYNC_STATE:-}" ]; then
+      { printf '%s\n' "$SYNC_STATE" >"$SYNC_STATE_FILE.tmp.$$"; } 2>/dev/null &&
+        mv -f "$SYNC_STATE_FILE.tmp.$$" "$SYNC_STATE_FILE" 2>/dev/null ||
+        rm -f "$SYNC_STATE_FILE.tmp.$$" 2>/dev/null
+    fi
     unset _vi_store _vi_want _vi_have _vi_users _vi_found _vi_f _vi_cust _vi_cfound _vi_ctext _vi_z _vi_zmiss
     return 0
   fi
@@ -638,6 +695,99 @@ ns_bind() {
      exit 0' tuc "$TEMP_MOUNT" "$APEX_CONSCRYPT_DIR" "$2" "$3" 2>/dev/null
 }
 
+# pids_without_overlay <argv0>... - those processes that do not see the
+# overlay, on one line. One that has just exited is left out.
+pids_without_overlay() {
+  _po_l=""
+  for _po_p in $(argv0_pids "$@"); do
+    ns_has_mount "$_po_p" "$APEX_CONSCRYPT_DIR" && continue
+    [ -f "$PROC_DIR/$_po_p/mountinfo" ] && _po_l="$_po_l $_po_p"
+  done
+  printf '%s' "${_po_l# }"
+  unset _po_l _po_p
+}
+
+# ns_bind_missing <versioned dir or ""> - binds $TEMP_MOUNT in every namespace
+# of init, the zygotes and their children that has no overlay yet, and trims
+# stacked mounts. Sets NB_OK (bound now), NB_HAD (had it) and NB_FAIL.
+ns_bind_missing() {
+  NB_OK=0
+  NB_HAD=0
+  NB_FAIL=0
+  _nb_probe=""
+  for _nb_f in "$TEMP_MOUNT"/*; do
+    [ -f "$_nb_f" ] && { _nb_probe="${_nb_f##*/}"; break; }
+  done
+  _nb_ns=$(ns_pids)
+  # Already a mount point there: by propagation, or bound before.
+  # shellcheck disable=SC2086 # the pid list is split on purpose
+  _nb_has=" $(pids_with_mount "$APEX_CONSCRYPT_DIR" $_nb_ns | tr '\n' ' ') "
+  _nb_todo=""
+  for _nb_pid in $_nb_ns; do
+    case "$_nb_has" in
+      *" $_nb_pid "*) NB_HAD=$((NB_HAD + 1)) ;;
+      *) _nb_todo="$_nb_todo $_nb_pid" ;;
+    esac
+  done
+  if [ -n "$_nb_todo" ]; then
+    _nb_res="$LOCK_DIR/ns_bind.$$"
+    ns_run "$_nb_res" "$_nb_todo" ns_bind "$_nb_probe" "$1"
+    while read -r _nb_pid _nb_rc; do
+      if [ "$_nb_rc" = 0 ]; then
+        NB_OK=$((NB_OK + 1))
+      else
+        NB_FAIL=$((NB_FAIL + 1))
+        log_debug "namespace bind failed for pid $_nb_pid"
+      fi
+    done <"$_nb_res"
+    rm -f "$_nb_res"
+  fi
+  # Safety net: a bind can still propagate into a namespace handled before
+  # it. One grep counts the mounts everywhere; only a stacked one is fixed.
+  for _nb_d in "$APEX_CONSCRYPT_DIR" $1; do
+    # shellcheck disable=SC2086 # the pid list is split on purpose
+    for _nb_pid in $(pids_with_stacked_mount "$_nb_d" $_nb_ns); do
+      log_debug "stacked mount on $_nb_d in pid $_nb_pid - trimmed"
+      ns_trim "$_nb_pid" "$_nb_d"
+    done
+  done
+  unset _nb_probe _nb_f _nb_ns _nb_has _nb_todo _nb_pid _nb_res _nb_rc _nb_d
+  return 0
+}
+
+# apex_versioned_dir - the /apex/com.android.conscrypt@<n> dir, if any.
+apex_versioned_dir() {
+  for _av_d in "${APEX_CONSCRYPT_DIR%/cacerts}"@*; do
+    [ -d "$_av_d" ] || continue
+    printf '%s' "$_av_d"
+    break
+  done
+  unset _av_d
+}
+
+# ns_heal <pids> - the overlay is active here but these processes do not see
+# it: the live store is shown at $TEMP_MOUNT once more and bound where it is
+# missing. The active mounts are not touched. Never mounts a first overlay.
+ns_heal() {
+  [ -n "$CMD_NSENTER" ] && is_mounted "$APEX_CONSCRYPT_DIR" || return 1
+  log_info "No overlay in pid $1 - mounting it there"
+  release_temp_mount
+  is_mounted "$TEMP_MOUNT" && return 1
+  mkdir -p "$TEMP_MOUNT" 2>/dev/null
+  if ! mount -o bind "$APEX_CONSCRYPT_DIR" "$TEMP_MOUNT" 2>/dev/null; then
+    log_warn "The trust store could not be shown at $TEMP_MOUNT"
+    rmdir "$TEMP_MOUNT" 2>/dev/null
+    return 1
+  fi
+  _nh_v=$(apex_versioned_dir)
+  [ -n "$_nh_v" ] && [ -d "$_nh_v/cacerts" ] && _nh_v="$_nh_v/cacerts" || _nh_v=""
+  ns_bind_missing "$_nh_v"
+  log_debug "namespace binds: $NB_OK new, $NB_HAD already there, $NB_FAIL failed"
+  release_temp_mount
+  unset _nh_v
+  return 0
+}
+
 # Order: the new set is built and checked on its own tmpfs first; the active
 # overlay is released only once that set is complete, so any failure up to
 # that point leaves it in place. A bind that fails after the release leaves
@@ -651,12 +801,7 @@ inject_high() {
   fi
   fix_permissions "$CERT_STAGE"
 
-  _ih_ver=""
-  for _ih_cand in "${APEX_CONSCRYPT_DIR%/cacerts}"@*; do
-    [ -d "$_ih_cand" ] || continue
-    _ih_ver="$_ih_cand"
-    break
-  done
+  _ih_ver=$(apex_versioned_dir)
   log_debug "Versioned apex dir: ${_ih_ver:-none}"
 
   # A staging tmpfs left by an interrupted run would stay mounted under the
@@ -666,7 +811,7 @@ inject_high() {
   if is_mounted "$TEMP_MOUNT"; then
     log_error "$TEMP_MOUNT cannot be released - the trust store is left as it is"
     write_stats "INJECT_OK=0"
-    unset _ih_ver _ih_cand
+    unset _ih_ver
     return 1
   fi
   rm -rf "$TEMP_MOUNT" 2>/dev/null
@@ -674,7 +819,7 @@ inject_high() {
   if ! mount_tmpfs "$TEMP_MOUNT"; then
     log_error "Failed to mount tmpfs on $TEMP_MOUNT - the trust store is left as it is"
     write_stats "INJECT_OK=0"
-    unset _ih_ver _ih_cand
+    unset _ih_ver
     return 1
   fi
 
@@ -682,7 +827,7 @@ inject_high() {
     log_error "New certificate set incomplete: $_ih_bad (is the tmpfs full?) - the trust store is left as it is"
     release_temp_mount
     write_stats "INJECT_OK=0"
-    unset _ih_ver _ih_cand _ih_bad
+    unset _ih_ver _ih_bad
     return 1
   fi
   fix_permissions "$TEMP_MOUNT"
@@ -698,7 +843,7 @@ inject_high() {
     log_error "bind FAILED: $APEX_CONSCRYPT_DIR - the stock trust store is in place"
     release_temp_mount
     write_stats "INJECT_OK=0"
-    unset _ih_ver _ih_cand _ih_bad
+    unset _ih_ver _ih_bad
     return 1
   fi
 
@@ -713,50 +858,20 @@ inject_high() {
   # init, the zygotes (found by argv0: zygote64's comm is "main" on HyperOS)
   # and the apps already running, each in its own mount namespace.
   if [ -n "$CMD_NSENTER" ]; then
-    _ih_ns_ok=0
-    _ih_ns_had=0
-    _ih_ns_fail=0
-    _ih_probe=""
-    for _ih_f in "$TEMP_MOUNT"/*; do
-      [ -f "$_ih_f" ] && { _ih_probe="${_ih_f##*/}"; break; }
-    done
     _ih_vdir=""
     [ -n "$_ih_ver" ] && [ -d "$_ih_ver/cacerts" ] && _ih_vdir="$_ih_ver/cacerts"
-    _ih_ns=$(ns_pids)
-    # Already a mount point there: reached by propagation from the bind above.
-    # shellcheck disable=SC2086 # the pid list is split on purpose
-    _ih_has=" $(pids_with_mount "$APEX_CONSCRYPT_DIR" $_ih_ns | tr '\n' ' ') "
-    _ih_todo=""
-    for _ih_pid in $_ih_ns; do
-      case "$_ih_has" in
-        *" $_ih_pid "*) _ih_ns_had=$((_ih_ns_had + 1)) ;;
-        *) _ih_todo="$_ih_todo $_ih_pid" ;;
-      esac
-    done
-    _ih_res="$LOCK_DIR/ns_bind.$$"
-    ns_run "$_ih_res" "$_ih_todo" ns_bind "$_ih_probe" "$_ih_vdir"
-    while read -r _ih_pid _ih_rc; do
-      if [ "$_ih_rc" = 0 ]; then
-        _ih_ns_ok=$((_ih_ns_ok + 1))
-      else
-        _ih_ns_fail=$((_ih_ns_fail + 1))
-        log_debug "namespace bind failed for pid $_ih_pid"
-      fi
-    done <"$_ih_res"
-    rm -f "$_ih_res"
-    # Safety net: a bind can still propagate into a namespace handled before
-    # it. One grep counts the mounts everywhere; only a stacked one is fixed.
-    for _ih_d in "$APEX_CONSCRYPT_DIR" $_ih_vdir; do
-      # shellcheck disable=SC2086 # the pid list is split on purpose
-      for _ih_pid in $(pids_with_stacked_mount "$_ih_d" $_ih_ns); do
-        log_debug "stacked mount on $_ih_d in pid $_ih_pid - trimmed"
-        ns_trim "$_ih_pid" "$_ih_d"
-      done
-    done
-    log_debug "namespace binds: $_ih_ns_ok new, $_ih_ns_had already there, $_ih_ns_fail failed"
-    [ "$_ih_ns_fail" -gt 0 ] &&
-      log_warn "$_ih_ns_fail running process(es) could not get the new set; they see it once restarted"
-    unset _ih_ns_ok _ih_ns_had _ih_ns_fail _ih_probe _ih_f _ih_vdir _ih_ns _ih_has _ih_todo _ih_res _ih_rc _ih_d
+    ns_bind_missing "$_ih_vdir"
+    _ih_ok=$NB_OK
+    _ih_had=$NB_HAD
+    # Once more: a process forked while the first list was worked off (at boot
+    # that can be system_server) has left the zygote's namespace with the old
+    # view and is in no list yet. What is forked from now on gets the overlay
+    # from its zygote. This also tries a failed bind again.
+    ns_bind_missing "$_ih_vdir"
+    log_debug "namespace binds: $((_ih_ok + NB_OK)) new ($NB_OK in the second pass), $_ih_had already there, $NB_FAIL failed"
+    [ "$NB_FAIL" -gt 0 ] &&
+      log_warn "$NB_FAIL running process(es) could not get the new set; they see it once restarted"
+    unset _ih_vdir _ih_ok _ih_had
   else
     log_warn "Skipping namespace binds - nsenter is unavailable on this device"
   fi
@@ -766,7 +881,7 @@ inject_high() {
   # there, so a lazy one follows.
   release_temp_mount
 
-  unset _ih_ver _ih_pid _ih_cand _ih_bad
+  unset _ih_ver _ih_bad
   verify_inject
 }
 

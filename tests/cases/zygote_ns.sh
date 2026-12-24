@@ -117,7 +117,7 @@ test_verify_fails_without_the_zygote_overlay() {
   run_mod service.sh
   assert_eq "$(stat_of INJECT_OK)" 1 "precondition: injected"
   : >"$TUC_ROOT/proc/3052/mountinfo"
-  in_mod 'verify_inject' && fail "verify passed with zygote64 on the stock store"
+  in_mod 'CMD_NSENTER=""; verify_inject' && fail "verify passed with zygote64 on the stock store"
   assert_grep "no overlay in zygote pid 3052" "$TUC_LOG" "zygote miss logged"
   # Force Inject repairs it: the refresh fails verification, the rebuild binds.
   out=$(run_mod service.sh --force-inject)
@@ -206,4 +206,79 @@ test_failed_bind_releases_the_staging_mount_everywhere() {
     assert_no_grep " $TUC_ROOT/mnt/tuc_stage " "$TUC_ROOT/proc/$p/mountinfo" "staging mount left in pid $p"
   done
   assert_no_grep " $TUC_ROOT/mnt/tuc_stage " "$TUC_MOUNTS" "staging mount left"
+}
+
+# system_server forked between the pid list and the bind in zygote64: it left
+# with the stock view, and still has zygote64's command line (v5.6 retest).
+late_fork() { # late_fork <argv0>: pid 4022 shows up after the first pid list
+  fake_proc 4022 3052 main "$1"
+  mv "$TUC_ROOT/proc/4022" "$TUC_ROOT/late"
+  cat >"$TUC_ROOT/hooks.sh" <<'EOF'
+ns_run() {
+  : >"$1"
+  for p in $2; do "$3" "$p" "$4" "$5"; echo "$p $?" >>"$1"; done
+  [ "$3" = ns_bind ] && [ -d "$R/late" ] && mv "$R/late" "$R/proc/4022"
+  return 0
+}
+EOF
+}
+
+test_process_forked_during_the_inject_gets_the_overlay() {
+  for name in zygote64 system_server; do
+    new_device 34
+    hyperos_procs
+    user_cert test-ca.pem "$TEST_HASH.0"
+    late_fork "$name"
+    run_mod post-fs-data.sh
+    run_mod service.sh
+    assert_grep " $TUC_APEX " "$TUC_ROOT/proc/4022/mountinfo" "overlay in the late $name"
+    assert_eq "$(grep -c " $TUC_APEX " "$TUC_ROOT/proc/3052/mountinfo")" 1 "mounts in zygote64"
+    assert_eq "$(stat_of INJECT_OK)" 1 "INJECT_OK ($name)"
+    assert_no_grep "No overlay in pid" "$TUC_LOG" "done by the inject itself"
+  done
+}
+
+# A running phone where system_server missed it (a boot with v5.5).
+lost_system_server() {
+  new_device 34
+  hyperos_procs
+  fake_proc 4022 3052 system_server system_server
+  user_cert test-ca.pem "$TEST_HASH.0"
+  run_mod post-fs-data.sh
+  run_mod service.sh
+  : >"$TUC_ROOT/proc/4022/mountinfo"
+  : >"$TUC_CALLS"
+}
+
+test_sync_mounts_the_overlay_system_server_lacks() {
+  for cmd in --sync --force-inject; do
+    lost_system_server
+    out=$(run_mod service.sh $cmd)
+    assert_eq "$out" "rc=0" "$cmd"
+    assert_grep "No overlay in pid 4022" "$TUC_LOG" "logged"
+    for p in 1 3052 4022 5000; do
+      assert_eq "$(grep -c " $TUC_APEX " "$TUC_ROOT/proc/$p/mountinfo")" 1 "$cmd: mounts in pid $p"
+    done
+    assert_no_grep "umount.* $TUC_APEX" "$TUC_CALLS" "$cmd: active overlay not touched"
+    assert_no_grep " $TUC_ROOT/mnt/tuc_stage " "$TUC_MOUNTS" "$cmd: staging mount left"
+    assert_file "$TUC_APEX/$TEST_HASH.0" "$cmd: store"
+    [ ! -d "$TUC_ROOT/mnt/tuc_stage" ] || fail "$cmd: staging dir left"
+  done
+}
+
+test_sync_without_a_missing_overlay_mounts_nothing() {
+  lost_system_server
+  run_mod service.sh --sync >/dev/null
+  : >"$TUC_CALLS"
+  run_mod service.sh --sync >/dev/null
+  assert_no_grep "^mount " "$TUC_CALLS" "no mount"
+  assert_no_grep "^nsenter " "$TUC_CALLS" "no nsenter"
+}
+
+test_unreachable_system_server_is_a_warning() {
+  lost_system_server
+  echo 'CMD_NSENTER=""' >"$TUC_ROOT/hooks.sh"
+  out=$(run_mod service.sh --sync)
+  assert_eq "$out" "rc=0" "apps are fine"
+  assert_grep "system_server (pid 4022) still uses the stock trust store" "$TUC_LOG" "warned"
 }

@@ -1,5 +1,28 @@
 # Changelog
 
+## v5.6
+
+**Live Sync**
+- A certificate added or removed while Live Sync was off, or in the first half minute after a boot, is synced as soon as Live Sync starts. Before, it waited for the next change, a Force Sync or a reboot, and a removed certificate stayed trusted until then.
+
+**Module**
+- The empty file Android leaves behind when it removes one of two certificates with the same subject is no longer counted or listed as a certificate, and never replaces a stock certificate of that name.
+- A certificate named `<hash>.1` with no `<hash>.0` in the store is shown with a wrong file name and the name it needs, instead of as trusted: Android never finds it.
+- A changed certificate of the same size is copied also when another file with a blank in its name ends in the same name.
+- Android 14+: `system_server` can no longer miss the certificates when it starts at the very moment of the boot inject. Before, it kept the stock store until the next restart while the log could say "Verify OK".
+- Android 14+: every sync and Force Inject checks that zygote and `system_server` see the overlay and mounts it where it is missing, without a rebuild.
+- `service.sh` started with a relative path is recognised by the locks and the watcher check.
+
+**Interface**
+- Log level 0 writes errors only; the `===` section lines are left out as well.
+- A new log level also applies to a running Live Sync. Before, it kept the old one until it was restarted.
+- The certificate cards update by themselves while the WebUI is open, and the status follows a sync within a few seconds.
+- With Live Sync off, the page says that changes wait for Force Sync or a reboot. Before, it named only the reboot.
+- A long serial number or name wraps inside its certificate card. Before, a long name hid tags such as "wrong file name".
+
+**Tests**
+- Behaviour tests for all of the above.
+
 ## v5.5
 
 **Module**

@@ -233,6 +233,7 @@
   <h3>The file name matters</h3>
   <p>Android finds certificates by the hash of their subject, so the file <strong>must</strong> be named <code>&lt;subject_hash_old&gt;.0</code>, e.g. <code>87bc3517.0</code>. Any other name is copied but ignored by Android. PEM and DER content both work, so an export from a proxy app such as HttpCanary can be copied in as it is.</p>
   <p>You do not need openssl to find the name: drop the file in under any name and press <strong>Sync</strong>. Its card in the certificate list is tagged <strong>wrong file name</strong> and shows the right one, e.g. <code>rename it to 87bc3517.0</code>.</p>
+  <p>The numbers must have no gap: Android looks for <code>.0</code>, then <code>.1</code> and so on, and stops at the first one missing. Use <code>.1</code> only when a <code>.0</code> with the same hash exists.</p>
   <div class="code-block"><div class="code-header"><span class="code-label">Termux</span><div class="code-header-right"><div class="code-dots"><span class="code-dot"></span><span class="code-dot"></span><span class="code-dot"></span></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div></div><div class="code-body"><pre>openssl x509 <span class="nw">-in</span> ca.pem <span class="nw">-noout</span> <span class="nw">-subject_hash_old</span></pre><div class="cmd-note">87bc3517 -&gt; name the file 87bc3517.0</div></div></div>
 
   <h3>Easiest way, without openssl</h3>
@@ -268,7 +269,7 @@
   <p>A tmpfs holding the merged set is mounted over <code>/system/etc/security/cacerts</code> at <code>post-fs-data</code>, before any app starts.</p>
 
   <h3>Verification</h3>
-  <p>Every inject and sync is checked against the live store: the store must hold at least the staged set, and every user and custom certificate must actually be there. On Android 14+ zygote, which every app is started from, must see the overlay too. The result is <code>INJECT_OK</code> and a log line such as:</p>
+  <p>Every inject and sync is checked against the live store: the store must hold at least the staged set, and every user and custom certificate must actually be there. On Android 14+ zygote, which every app is started from, must see the overlay too, and so must <code>system_server</code>; where it is missing it is mounted. The result is <code>INJECT_OK</code> and a log line such as:</p>
   <pre class="file">Verify OK - 151 certs live, 1/1 user certs trusted, 1/1 custom certs trusted</pre>
   <p>A mount that silently failed is reported as a failure, never as a success.</p>
   <div class="note">
@@ -297,8 +298,11 @@
   <p>The watcher checks every 60 seconds that <code>inotifyd</code> is still running, restarts it if not and syncs once to catch anything missed. If it fails more than 5 times within 10 minutes - or <code>inotifyd</code> is not available at all - Live Sync switches to <strong>polling every 30 seconds</strong>. Both modes are shown in the Live Sync card.</p>
   <p>When idle, Live Sync is two sleeping processes - the watcher and its <code>inotifyd</code> - and uses no CPU.</p>
 
+  <h3>Changes made while nothing was watching</h3>
+  <p>When the watcher starts - at boot or when you turn Live Sync on - it compares your certificates with the ones the system store was last built from, and syncs once if they differ.</p>
+
   <h3>Turned off</h3>
-  <p>With Live Sync off, certificates are still injected at every boot; changes just wait for the next reboot or for <strong>Force Inject</strong>.</p>
+  <p>With Live Sync off, certificates are still injected at every boot; changes just wait until you turn Live Sync on, press <strong>Force Inject</strong> or reboot. A certificate removed meanwhile stays trusted until then.</p>
 </div>
 
 <!-- 6 -->
@@ -444,6 +448,7 @@
 ├── certs/             <span class="cm">your custom certificates</span>
 ├── base_certs/        <span class="cm">snapshot of the stock store</span>
 ├── cert_stage/        <span class="cm">the merged set that is mounted</span>
+├── last_sync_state    <span class="cm">what the store was last built from</span>
 ├── exclude_hashes
 ├── exclude_subjects
 ├── locks/

@@ -11,6 +11,14 @@ MODDIR="${0%/*}"
 case "$MODDIR" in
   '' | "$0") MODDIR="/data/adb/modules/trust-user-certs" ;;
 esac
+# Absolute, also in this process's own command line: the locks and the watcher
+# check know a process of this module by the module path in it. Started as
+# `sh ./service.sh`, it starts itself once more with the full path.
+MODDIR=$(cd "$MODDIR" 2>/dev/null && pwd) || MODDIR="/data/adb/modules/trust-user-certs"
+case "$0" in
+  /*) ;;
+  *) [ -f "$MODDIR/service.sh" ] && exec sh "$MODDIR/service.sh" "$@" ;;
+esac
 
 . "$MODDIR/sh/common.sh"
 . "$MODDIR/sh/inject.sh"
@@ -46,6 +54,7 @@ watcher_shutdown() {
   rm -f "$WATCH_FIFO" 2>/dev/null
   [ "$(watcher_pid)" = "$$" ] && rm -f "$WATCH_PID_FILE" 2>/dev/null
   write_stats "LIVESYNC_STATUS=stopped" "LIVESYNC_PID=0"
+  _load_log_level
   log_info "Watcher stopped (pid $$)"
   exit 0
 }
@@ -55,6 +64,7 @@ watcher_shutdown() {
 # is spawned until an event arrives or the WATCH_TICK health check runs.
 EV_PID=0
 POLL_SLEEP_PID=0
+WATCH_MISSED=0 # 1: the certificates changed while no watcher ran
 
 ev_stop_inotifyd() {
   if [ "$EV_PID" -gt 0 ] && inotifyd_is "$EV_PID"; then
@@ -109,6 +119,15 @@ ev_setup() {
   return 0
 }
 
+# log_missed - why a starting watcher syncs (change_missed).
+log_missed() {
+  if [ -f "$SYNC_STATE_FILE" ]; then
+    log_info "Certificates changed while Live Sync was not running - syncing"
+  else
+    log_info "The last sync did not complete - syncing"
+  fi
+}
+
 # ev_loop - only returns when event mode has to be given up (poll takes over).
 ev_loop() {
   _pending=0 # a sync is owed
@@ -120,6 +139,12 @@ ev_loop() {
   _fast=0
   uptime_s
   _win=$UPTIME_S
+  if [ "$WATCH_MISSED" = 1 ]; then
+    WATCH_MISSED=0
+    _pending=1
+    _first=$UPTIME_S
+    log_missed
+  fi
 
   while :; do
     if [ "$_pending" = 1 ]; then _t=$WATCH_DEBOUNCE; else _t=$WATCH_TICK; fi
@@ -149,13 +174,13 @@ ev_loop() {
       uptime_s
       if [ "$_hit" = 1 ]; then
         _nev=$((_nev + 1))
+        [ "$_nev" -gt 1 ] || _what="$_ev ${_dir##*/}/${_name}"
         if [ "$_pending" = 0 ]; then
           _pending=1
           # The burst starts when its first event ARRIVES - not when this
           # read began (after a 60 s idle wait that would count as "late"
           # and split every burst in two, as seen on the phone).
           _first=$UPTIME_S
-          _what="$_ev ${_dir##*/}/${_name}"
         fi
       fi
       [ "$_pending" = 1 ] || continue
@@ -175,6 +200,9 @@ ev_loop() {
       fi
     fi
 
+    # The level may have been changed since the watcher started.
+    _load_log_level
+
     if [ "$_rearm" = 1 ]; then
       _rearm=0
       log_info "Watch targets changed - restarting inotifyd"
@@ -183,7 +211,8 @@ ev_loop() {
 
     if [ "$_pending" = 1 ]; then
       _pending=0
-      log_info "Change detected ($_nev event(s), first: $_what)"
+      # Without an event the reason is already in the log.
+      [ "$_nev" = 0 ] || log_info "Change detected ($_nev event(s), first: $_what)"
       _nev=0
       do_live_sync
       log_rotate
@@ -212,28 +241,21 @@ ev_loop() {
         # Changes made while it was down were not seen: resync once.
         _pending=1
         _first=$UPTIME_S
-        _what="watcher restart"
+        log_info "inotifyd is running again - syncing in case a change was missed"
       fi
     fi
   done
 }
 
 # ── Poll engine (fallback) ────────────────────────────────────────────────────
-# Directory mtimes change on create/delete/rename; file mtimes and sizes catch
-# an in-place overwrite (cp -f into the custom dir).
-poll_fingerprint() {
-  if [ -n "$CMD_STAT" ]; then
-    $CMD_STAT -c '%n %Y %s' "$USER_CERT_DIR" "$USER_CERT_DIR"/* \
-      "$CUSTOM_CERT_DIR" "$CUSTOM_CERT_DIR"/* 2>/dev/null
-  else
-    ls -la "$USER_CERT_DIR" "$CUSTOM_CERT_DIR" 2>/dev/null
-  fi
-}
-
 poll_loop() {
   write_stats "LIVESYNC_MODE=poll" "LIVESYNC_PID=$$" "LIVESYNC_STATUS=running"
   log_info "Polling the certificate store every ${POLL_INTERVAL}s"
   _last=$(poll_fingerprint)
+  if change_missed; then
+    log_missed
+    do_live_sync
+  fi
   while :; do
     # sleep & wait: a TERM arrives while waiting and the trap runs at once.
     sleep "$POLL_INTERVAL" &
@@ -242,6 +264,7 @@ poll_loop() {
     POLL_SLEEP_PID=0
     _cur=$(poll_fingerprint)
     if [ "$_cur" != "$_last" ]; then
+      _load_log_level
       log_info "Poll: change detected in the certificate store"
       do_live_sync
       log_rotate
@@ -254,6 +277,8 @@ poll_loop() {
 
 # ── The watcher itself ────────────────────────────────────────────────────────
 run_watcher() {
+  # At boot this runs long after the script read its config.
+  _load_log_level
   # Check and PID file write under one lock: two starters at once would both
   # pass the check, and the one whose PID is overwritten could never be
   # stopped.
@@ -285,6 +310,9 @@ run_watcher() {
     # false. A dead inotifyd is found by the WATCH_TICK health check instead.
     log_sep "Live Sync watcher started (mode=events, pid=$$)"
     write_stats "LIVESYNC_MODE=events" "LIVESYNC_PID=$$" "LIVESYNC_STATUS=running" "WATCH_RESTARTS=0"
+    # Checked with inotifyd already running: a change is either seen here or
+    # reported as an event.
+    change_missed && WATCH_MISSED=1
     ev_loop
     ev_stop_inotifyd
     exec 3>&-
@@ -517,7 +545,7 @@ cmd_status() {
   _badname=0
   if [ -d "$USER_CERT_DIR" ]; then
     for _f in "$USER_CERT_DIR"/*; do
-      [ -f "$_f" ] || continue
+      [ -f "$_f" ] && ! user_mark "$_f" || continue
       _users=$((_users + 1))
       if cert_is_excluded "$_f" "$_store"; then
         _excluded=$((_excluded + 1))
@@ -525,7 +553,7 @@ cmd_status() {
       fi
       [ -f "$_store/${_f##*/}" ] || continue
       # In the store under a name Android never looks up: not trusted.
-      if cert_name_ok "$_f"; then
+      if cert_name_ok "$_f" && ! cert_gap "$_f" "$_store" >/dev/null; then
         _trusted=$((_trusted + 1))
       else
         _badname=$((_badname + 1))
@@ -546,7 +574,7 @@ cmd_status() {
         continue
       fi
       [ -f "$_store/${_f##*/}" ] || continue
-      if cert_name_ok "$_f"; then
+      if cert_name_ok "$_f" && ! cert_gap "$_f" "$_store" >/dev/null; then
         _ctrusted=$((_ctrusted + 1))
       else
         _cbadname=$((_cbadname + 1))
@@ -582,6 +610,7 @@ cmd_status() {
   printf 'CUSTOM_TRUSTED=%s\n' "$_ctrusted"
   printf 'CUSTOM_EXCLUDED=%s\n' "$_cexcluded"
   printf 'CUSTOM_BADNAME=%s\n' "$_cbadname"
+  printf 'CERTS_ID=%s\n' "$(certs_id "$_store")"
   printf 'CUSTOM_DIR=%s\n' "$CUSTOM_CERT_DIR"
   printf 'FAIL=%s\n' "$(read_fail_count)"
   printf 'FAIL_LIMIT=%s\n' "$FAIL_LIMIT"
@@ -612,7 +641,27 @@ cmd_status() {
   unset _store _users _trusted _excluded _badname _wstate _f _ip _ia _cust _ctrusted _cexcluded _cbadname
 }
 
-# Emits: <name>|<source>|<trusted 0/1/x>|<base64 of the file (PEM or DER)>
+# Emits: <name>|<source>|<trusted 0/1/x/g<n>>|<base64 of the file (PEM or DER)>
+# x = excluded by a rule; g<n> = in the store, but Android stops at the missing
+# <hash>.<n> before it gets to this file.
+# certs_id <store> - changes whenever --certs could print something else: the
+# certificates, the store or the exclusion rules changed. The WebUI reads the
+# cards again only then. Empty without md5sum (it then reads them every time).
+certs_id() {
+  [ -n "$CMD_MD5SUM" ] || return 0
+  # One stat for everything: --status runs on a timer in the WebUI.
+  if [ -n "$CMD_STAT" ]; then
+    _ci=$($CMD_STAT -c '%n %Y %s' "$USER_CERT_DIR" "$USER_CERT_DIR"/* \
+      "$CUSTOM_CERT_DIR" "$CUSTOM_CERT_DIR"/* "$1" "$1"/* \
+      "$EXCLUDE_HASH_FILE" "$EXCLUDE_SUBJ_FILE" 2>/dev/null | $CMD_MD5SUM 2>/dev/null)
+  else
+    _ci=$(ls -la "$USER_CERT_DIR" "$CUSTOM_CERT_DIR" "$1" \
+      "$EXCLUDE_HASH_FILE" "$EXCLUDE_SUBJ_FILE" 2>/dev/null | $CMD_MD5SUM 2>/dev/null)
+  fi
+  printf '%s\n' "${_ci%% *}"
+  unset _ci
+}
+
 # At most CERTS_MAX per source; the rest is reported as "+more|<source>|<n>".
 CERTS_MAX=40
 cmd_certs() {
@@ -622,14 +671,14 @@ cmd_certs() {
     if [ "$_dir" = "$USER_CERT_DIR" ]; then _src="user"; else _src="custom"; fi
     _n=0
     for _f in "$_dir"/*; do
-      [ -f "$_f" ] || continue
+      [ -f "$_f" ] && ! user_mark "$_f" || continue
       _n=$((_n + 1))
       [ "$_n" -gt "$CERTS_MAX" ] && continue
       _base="${_f##*/}"
       if cert_is_excluded "$_f" "$_store"; then
         _t=x
       elif [ -f "$_store/$_base" ]; then
-        _t=1
+        if _t=$(cert_gap "$_f" "$_store"); then _t="g$_t"; else _t=1; fi
       else
         _t=0
       fi

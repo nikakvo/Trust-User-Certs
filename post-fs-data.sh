@@ -19,7 +19,7 @@ esac
 mkdir -p "$DATA_DIR" "$LOG_DIR" "$LOCK_DIR" "$CUSTOM_CERT_DIR" 2>/dev/null
 # Temp files of a run killed between its write and its mv. Nothing else runs
 # this early, so none of them belongs to a live writer.
-rm -f "$FAIL_FILE".tmp.* "$STATS_FILE".tmp.* "$CONFIG_FILE".tmp.* 2>/dev/null
+rm -f "$FAIL_FILE".tmp.* "$STATS_FILE".tmp.* "$CONFIG_FILE".tmp.* "$SYNC_STATE_FILE".tmp.* 2>/dev/null
 
 _load_log_level
 log_rotate

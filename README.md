@@ -113,7 +113,7 @@ The certificate set is rebuilt from `base_certs` - a snapshot of the OS trust st
 
 ### Verification
 
-Every inject and sync checks that the live store holds at least the staged set and that every user and custom certificate actually reached it. On Android 14+ it also checks that zygote, which every app is started from, sees the overlay; if not, verification fails and Force Inject rebuilds it:
+Every inject and sync checks that the live store holds at least the staged set and that every user and custom certificate actually reached it. On Android 14+ it also checks that zygote, which every app is started from, sees the overlay, and so does `system_server`; where it is missing it is mounted. If zygote still lacks it, verification fails and Force Inject rebuilds it:
 
 ```
 Verify OK - 151 certs live, 1/1 user certs trusted, 1/1 custom certs trusted
@@ -135,7 +135,7 @@ Only creations, completed writes, deletions and renames count; reading the certi
 Change detected (2 event(s), first: n cacerts-added/87bc3517.0)
 ```
 
-Every 60 seconds the watcher checks that `inotifyd` is still alive and restarts it if not, followed by one resync. After more than 5 failures in 10 minutes - or when `inotifyd` does not exist - it switches to polling every 30 s. A sync lock serialises the watcher, syncs and Force Inject from the UI, and the deferred inject at boot on Android 14+ (which waits up to 20 s for it and then injects anyway); it stores its owner PID, so a process that dies mid-sync cannot leave Live Sync stuck.
+Every 60 seconds the watcher checks that `inotifyd` is still alive and restarts it if not, followed by one resync. When the watcher starts (at boot, or when Live Sync is turned on) it compares the certificates with `last_sync_state` and syncs once if they changed while nothing was watching. After more than 5 failures in 10 minutes - or when `inotifyd` does not exist - it switches to polling every 30 s. A sync lock serialises the watcher, syncs and Force Inject from the UI, and the deferred inject at boot on Android 14+ (which waits up to 20 s for it and then injects anyway); it stores its owner PID, so a process that dies mid-sync cannot leave Live Sync stuck.
 
 PIDs from a file are never trusted on their own: a process counts as the watcher only if it is alive, not a zombie, and its command line contains the module's path. Runtime files are cleared at every boot.
 
@@ -165,6 +165,7 @@ PIDs from a file are never trusted on their own: a process counts as the watcher
 ├── certs/              - your custom certificates
 ├── base_certs/         - pristine snapshot of the OS trust store
 ├── cert_stage/         - the merged set that gets mounted
+├── last_sync_state     - the certificates the store was last built from
 ├── locks/              - sync / stats / config / watcher locks
 ├── exclude_hashes      - exclusion rules by subject hash
 ├── exclude_subjects    - exclusion rules by certificate body pattern
@@ -184,6 +185,8 @@ PIDs from a file are never trusted on their own: a process counts as the watcher
 Put certificates in `/data/adb/trust-user-certs/certs/`. Live Sync picks them up within seconds (with Live Sync off: **Force Inject**). They appear in Settings under **System**.
 
 Files **must** be named `<subject_hash_old>.0` - that is how Android looks certificates up in the trust store. A file with any other name is copied but ignored by the platform. PEM and DER both work, so an export from a proxy app such as HttpCanary can be copied in as it is.
+
+The numbers must have no gap: Android looks for `.0`, then `.1` and so on, and stops at the first one missing. Use `.1` only when a `.0` with the same hash exists.
 
 The easiest way to get the name: copy the file in under any name and press **Sync**. Its card in the WebUI certificate list is tagged *wrong file name* and shows the name it needs.
 

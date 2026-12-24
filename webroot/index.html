@@ -161,11 +161,11 @@ body {
 }
 .cert-ico svg { width: 15px; height: 15px; }
 .cert-body { flex: 1; min-width: 0; }
-.cert-cn { font-size: 13px; font-weight: 700; color: var(--text-hi); margin-bottom: 2px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cert-cn { font-size: 13px; font-weight: 700; color: var(--text-hi); margin-bottom: 2px; }
 .cert-org { font-size: 9px; font-family: var(--mono); color: var(--text-dim); margin-bottom: 5px; }
 .cert-meta { display: flex; flex-direction: column; gap: 2px; }
 .cert-row { font-size: 9px; font-family: var(--mono); color: var(--text-dim); }
+.cert-cn, .cert-org, .cert-row { overflow-wrap: anywhere; } /* a 20-byte serial, a long name */
 .cert-row b { color: var(--text); }
 .cert-valid { color: var(--green) !important; }
 .cert-expired { color: var(--red) !important; }
@@ -373,6 +373,7 @@ body {
 .cert-tag {
   font-size: 8px; font-family: var(--mono); padding: 1px 5px;
   border-radius: 3px; margin-left: 6px; vertical-align: middle;
+  display: inline-block; white-space: nowrap;
 }
 .cert-tag.user   { background: var(--blue-dim);  color: var(--blue);  border: 1px solid rgba(59,130,246,0.25); }
 .cert-tag.custom { background: var(--teal-dim);  color: var(--teal);  border: 1px solid rgba(45,212,191,0.25); }
@@ -937,7 +938,7 @@ function renderLiveSync(st) {
     label.innerHTML = info;
   } else if (st.WATCHER === 'disabled') {
     dot.className = 'rdot unknown';
-    label.innerHTML = '<b>DISABLED</b> · certs sync on reboot only';
+    label.innerHTML = '<b>DISABLED</b> · changes wait for Force Sync or a reboot';
   } else {
     dot.className = 'rdot dead';
     label.innerHTML = '<b>DEAD</b> · press Force Sync to restart it';
@@ -1317,16 +1318,34 @@ function certNameOk(name, hash) {
 }
 
 // ── Certificates ─────────────────────────────────────────────────────────────
-async function refreshCerts() {
+// _certsId: the CERTS_ID the cards were read at, null = read them again.
+// _certsKey: what the cards show; the same text is not drawn twice.
+var _certsId = null, _certsKey = null, _certsRun = 0;
+
+// quiet: by itself, without "loading…"; if it fails, the cards stay.
+async function refreshCerts(quiet) {
   var list = document.getElementById('certList');
-  list.innerHTML = '<div class="cert-empty">loading…</div>';
+  var run = ++_certsRun;
+  var id = STATUS.CERTS_ID || null;
+  if (!quiet) {
+    _certsKey = null;
+    list.innerHTML = '<div class="cert-empty">loading…</div>';
+  }
   var raw;
   try {
     raw = await svc('--certs', 60000);
   } catch (e) {
-    list.innerHTML = '<div class="cert-empty">error reading certificates</div>';
+    if (run !== _certsRun) return;
+    _certsId = null;
+    if (_certsKey === null) list.innerHTML = '<div class="cert-empty">error reading certificates</div>';
     return;
   }
+  if (run !== _certsRun) return; // a newer read is on its way
+  _certsId = id;
+  var today = new Date().toISOString().slice(0, 10);
+  var key = today + '\n' + (raw || '');
+  if (key === _certsKey) return;
+  _certsKey = key;
 
   var lines = (raw || '').split('\n').filter(function (l) { return l.indexOf('|') > 0; });
   if (!lines.length) {
@@ -1334,7 +1353,6 @@ async function refreshCerts() {
     return;
   }
 
-  var today = new Date().toISOString().slice(0, 10);
   var cards = [];
 
   lines.forEach(function (line) {
@@ -1349,7 +1367,9 @@ async function refreshCerts() {
     }
     if (parts.length < 4) return;
     var name = parts[0], source = parts[1], state = parts[2], b64 = parts[3];
-    var trusted = state === '1';
+    // g<n>: in the store, but Android stops at the missing number n before it.
+    var gap = /^g(\d+)$/.exec(state);
+    var trusted = state === '1' || !!gap;
     var ruled = state === 'x';
     var cert;
     try {
@@ -1365,7 +1385,8 @@ async function refreshCerts() {
 
     var expired = cert.notAfter < today;
     // In the store under a name Android never looks up: not really trusted.
-    var badName = !certNameOk(name, cert.hash);
+    var hashOk = certNameOk(name, cert.hash);
+    var badName = !hashOk || !!gap;
     var stroke = expired ? 'var(--red)' : (trusted && !badName ? 'var(--green)' : 'var(--amber)');
     var tag = '<span class="cert-tag ' + (source === 'custom' ? 'custom' : 'user') + '">' +
               esc(source) + '</span>';
@@ -1390,7 +1411,7 @@ async function refreshCerts() {
             '<div class="cert-row">file &nbsp;<b>' + esc(name) + '</b> &nbsp;' + esc(cert.fmt) + '</div>' +
             (badName
               ? '<div class="cert-row cert-expired">Android ignores this name - rename it to &nbsp;<b>' +
-                esc(cert.hash) + '.0</b></div>'
+                esc(cert.hash) + '.' + (hashOk && gap ? gap[1] : '0') + '</b></div>'
               : '') +
             (cert.issuer && cert.issuer !== cert.cn
               ? '<div class="cert-row">issued by &nbsp;<b>' + esc(cert.issuer) + '</b></div>'
@@ -1398,7 +1419,7 @@ async function refreshCerts() {
             '<div class="cert-row">valid from &nbsp;<b>' + esc(cert.notBefore) + '</b></div>' +
             '<div class="cert-row">valid until &nbsp;<b class="' +
               (expired ? 'cert-expired' : 'cert-valid') + '">' + esc(cert.notAfter) + '</b></div>' +
-            '<div class="cert-row">serial &nbsp;<b>' + esc(cert.serial) + '</b></div>' +
+            '<div class="cert-row">serial&nbsp; <b>' + esc(cert.serial) + '</b></div>' +
           '</div>' +
         '</div>' +
       '</div>');
@@ -1421,6 +1442,22 @@ async function refreshAll() {
   } finally {
     _busy = false;
   }
+}
+
+// The page keeps itself up to date: the status, and the cards when something
+// they show has changed. Not during an action, which refreshes at its end.
+var _live = false, _liveAgain = false;
+async function liveRefresh() {
+  if (_live) { _liveAgain = true; return; }
+  if (document.hidden || !EXEC_MODE || _busy || document.querySelector('.running[id^="btn-"]')) return;
+  _live = true;
+  try {
+    await refreshStatus();
+    if (!STATUS.CERTS_ID || STATUS.CERTS_ID !== _certsId) await refreshCerts(true);
+  } finally {
+    _live = false;
+  }
+  if (_liveAgain) { _liveAgain = false; liveRefresh(); }
 }
 
 // ── Help page ────────────────────────────────────────────────────────────────
@@ -1464,15 +1501,18 @@ async function init() {
 document.addEventListener('DOMContentLoaded', init);
 
 document.addEventListener('visibilitychange', function () {
-  if (!document.hidden && EXEC_MODE) { refreshStatus(); loadLogs(); }
+  if (!document.hidden && EXEC_MODE) { liveRefresh(); loadLogs(); }
 });
 
-setInterval(function () {
-  if (!document.hidden && EXEC_MODE && !_busy) refreshStatus();
-}, 30000);
+setInterval(liveRefresh, 30000);
 
-setInterval(function () {
-  if (!document.hidden && EXEC_MODE && !_busy) loadLogs();
+// A new log line means that something happened (a sync, say): show it now, not
+// at the next 30 s tick.
+setInterval(async function () {
+  if (document.hidden || !EXEC_MODE || _busy) return;
+  var before = _lastLogRaw;
+  await loadLogs();
+  if (before !== null && _lastLogRaw !== null && _lastLogRaw !== before) liveRefresh();
 }, 5000);
 </script>
 </body>

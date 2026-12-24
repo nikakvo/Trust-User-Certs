@@ -36,6 +36,9 @@ EXCLUDE_SUBJ_FILE="$DATA_DIR/exclude_subjects"
 
 CERT_STAGE="$DATA_DIR/cert_stage"
 BASE_CERT_DIR="$DATA_DIR/base_certs"
+# Fingerprint of the user/custom certificates the trust store was last built
+# from (stage_certs, verify_inject). Missing: the last build did not succeed.
+SYNC_STATE_FILE="$DATA_DIR/last_sync_state"
 
 # Root-only drop-in dir for manually added certificates.
 CUSTOM_CERT_DIR="$DATA_DIR/certs"
@@ -206,6 +209,34 @@ cert_name_ok() {
   return "$_cn_rc"
 }
 
+# cert_gap <file> <store> - Android looks for <hash>.0, .1, .2 ... and stops at
+# the first number that is not in the store. True if it stops before this
+# file's own number; prints the number the file needs. An empty file counts as
+# present (see user_mark). ".01" is a gap too: Android asks for ".1".
+cert_gap() {
+  _cg_b="${1##*/}"
+  _cg_n="${_cg_b##*.}"
+  _cg_i=0
+  case "$_cg_n" in
+    '' | *[!0-9]*) _cg_i=$_cg_n ;; # no number at all: cert_name_ok's business
+  esac
+  while [ "$_cg_i" != "$_cg_n" ]; do
+    if [ ! -f "$2/${_cg_b%.*}.$_cg_i" ]; then
+      printf '%s\n' "$_cg_i"
+      unset _cg_b _cg_n _cg_i
+      return 0
+    fi
+    _cg_i=$((_cg_i + 1))
+  done
+  unset _cg_b _cg_n _cg_i
+  return 1
+}
+
+# user_mark <file> - an empty file in Android's user dir is no certificate:
+# Android empties a removed <hash>.0 while a <hash>.1 exists, so that the
+# lookup by number still reaches the .1.
+user_mark() { [ "${1%/*}" = "$USER_CERT_DIR" ] && [ -f "$1" ] && [ ! -s "$1" ]; }
+
 # Reads `od -tx1` output of a DER certificate and prints its subject
 # (the whole DER element) as printf \ooo escapes, or nothing.
 _cert_subject_esc() {
@@ -256,17 +287,26 @@ log_tools() {
 # zygote64. Not by name: on HyperOS zygote64's comm is "main", and a pgrep for
 # "zygote" finds only webview_zygote and per-app zygotes there. One grep over
 # all command lines, then the few candidates are checked exactly.
-zygote_pids() {
-  for _zp_f in $(grep -l -s '^zygote' "$PROC_DIR"/[0-9]*/cmdline 2>/dev/null); do
+# A process zygote64 has just forked still has its command line and is listed
+# too, for a moment.
+zygote_pids() { argv0_pids zygote zygote64; }
+
+# argv0_pids <name>... - the processes whose argv0 is exactly one of the names.
+argv0_pids() {
+  _zp_e=""
+  for _zp_a in "$@"; do _zp_e="$_zp_e -e ^$_zp_a"; done
+  # shellcheck disable=SC2086 # one -e per name
+  for _zp_f in $(grep -l -s $_zp_e "$PROC_DIR"/[0-9]*/cmdline 2>/dev/null); do
     _zp_a=$(tr '\000' '\n' <"$_zp_f" 2>/dev/null | head -n 1)
-    case "$_zp_a" in
-      zygote | zygote64)
+    [ -n "$_zp_a" ] || continue
+    case " $* " in
+      *" $_zp_a "*)
         _zp_p="${_zp_f%/cmdline}"
         printf '%s\n' "${_zp_p##*/}"
         ;;
     esac
   done
-  unset _zp_f _zp_a _zp_p
+  unset _zp_e _zp_f _zp_a _zp_p
   return 0
 }
 
@@ -582,6 +622,7 @@ log_info() { [ "$LOG_LEVEL_VAL" -ge 1 ] && _log INFO "$*"; return 0; }
 log_debug() { [ "$LOG_LEVEL_VAL" -ge 2 ] && _log DEBUG "$*"; return 0; }
 
 log_sep() {
+  [ "$LOG_LEVEL_VAL" -ge 1 ] || return 0
   mkdir -p "$LOG_DIR" 2>/dev/null
   printf '=== %s %s ===\n' "$(_ts)" "$*" >>"$LOG_FILE" 2>/dev/null
   return 0
@@ -599,7 +640,7 @@ log_rotate() {
   if [ "$_lr_size" -gt "$LOG_MAX_BYTES" ]; then
     if tail -n "$LOG_KEEP_LINES" "$LOG_FILE" >"$LOG_FILE.rot" 2>/dev/null; then
       mv -f "$LOG_FILE.rot" "$LOG_FILE" 2>/dev/null
-      _log INFO "log rotated (was $_lr_size bytes)"
+      log_info "log rotated (was $_lr_size bytes)"
     else
       rm -f "$LOG_FILE.rot" 2>/dev/null
     fi
@@ -829,6 +870,8 @@ guard_blocked() {
 # ── Small utilities ───────────────────────────────────────────────────────────
 is_mounted() { grep -q " $1 " /proc/mounts 2>/dev/null; }
 
+# count_files <dir> - regular files that are not empty (an empty one in the
+# stage or the store is Android's mark for a removed certificate).
 count_files() {
   [ -d "$1" ] || {
     printf '0'
@@ -836,7 +879,7 @@ count_files() {
   }
   _cf=0
   for _cf_f in "$1"/*; do
-    [ -f "$_cf_f" ] || continue
+    [ -f "$_cf_f" ] && [ -s "$_cf_f" ] || continue
     _cf=$((_cf + 1))
   done
   printf '%s' "$_cf"

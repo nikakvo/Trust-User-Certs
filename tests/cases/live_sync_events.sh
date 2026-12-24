@@ -97,7 +97,7 @@ test_overflow_and_a_dead_inotifyd_resync() {
   ev_run 1
   assert_eq "$(ev_count "Change detected (1 event(s), first: o /)")" 1 "overflow synced"
   assert_grep "is gone - restarting (1/1)" "$TUC_LOG" "dead inotifyd restarted"
-  assert_eq "$(ev_count "first: watcher restart)")" 1 "resync after the restart"
+  assert_eq "$(ev_count "inotifyd is running again - syncing")" 1 "resync after the restart"
   assert_eq "$(ev_count "Live sync started")" 2 "syncs"
   assert_grep "inotifyd failed 2 times within 600s - switching to poll mode" "$TUC_LOG" "then poll mode"
   assert_eq "$(cat "$TUC_ROOT/.ino_n")" 2 "inotifyd runs"

@@ -101,17 +101,18 @@ else
       store=$(trust_store_dir)
       echo "Wrong file name (Android ignores these files):"
       for f in "$CUSTOM_CERT_DIR"/* "$USER_CERT_DIR"/*; do
-        [ -f "$f" ] && [ -f "$store/${f##*/}" ] || continue
+        [ -f "$f" ] && ! user_mark "$f" && [ -f "$store/${f##*/}" ] || continue
         cmp -s "$f" "$store/${f##*/}" 2>/dev/null || ! cert_excluded "$f" || continue
-        cert_name_ok "$f" && continue
+        gap=""
+        if cert_name_ok "$f"; then gap=$(cert_gap "$f" "$store") || continue; fi
         if [ "${f%/*}" = "$CUSTOM_CERT_DIR" ]; then src=custom; else src=user; fi
         h=$(cert_name_hash "$f")
         if [ -z "$h" ]; then
           echo "  $src ${f##*/}: is not named <subject_hash_old>.0"
         elif [ "$src" = custom ]; then
-          echo "  $src ${f##*/}: rename it to $h.0"
+          echo "  $src ${f##*/}: rename it to $h.${gap:-0}"
         else
-          echo "  $src ${f##*/}: Android looks it up as $h.0"
+          echo "  $src ${f##*/}: Android looks it up as $h.${gap:-0}"
         fi
       done
     )
